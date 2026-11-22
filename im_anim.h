@@ -154,6 +154,15 @@ typedef float (*iam_ease_fn)(float t);
 // Frame management
 IM_ANIM_API void iam_update_begin_frame();                                                      // Call once per frame before any tweens.
 IM_ANIM_API void iam_gc(unsigned int max_age_frames = 600);                                     // Remove stale tween entries older than max_age_frames.
+
+// Contexts (optional): every tween, spring, clip, path, style and setting belongs to the current context. A default
+// context is current from the start. With several ImGui contexts, give each its own and make it current along with
+// ImGui::SetCurrentContext(). Calls cost the same either way; a switch copies the state's handles (a few KB).
+struct iam_context;
+IM_ANIM_API iam_context* iam_create_context();                                                   // A new, empty context (not made current).
+IM_ANIM_API void iam_destroy_context(iam_context* ctx);                                          // Frees its state; if current, the default context becomes current.
+IM_ANIM_API void iam_set_current_context(iam_context* ctx);                                      // nullptr: the default context.
+IM_ANIM_API iam_context* iam_get_current_context();
 IM_ANIM_API void iam_pool_clear();																	// Manually clean up pools.
 IM_ANIM_API void iam_reserve(int cap_float, int cap_vec2, int cap_vec4, int cap_int, int cap_color); // Pre-allocate pool capacity.
 IM_ANIM_API void iam_set_ease_lut_samples(int count);                                           // Set LUT resolution for parametric easings (default: 256).
