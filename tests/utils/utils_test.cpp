@@ -156,6 +156,46 @@ int main() {
 		ImGui::GetStyle() = original;
 	}
 
+	// ---------------- Every tween lands exactly on its target, under each policy ----------------
+	{
+		iam_path::begin(ImHashStr("land_path"), iam_v2(0, 0)).line_to(iam_v2(30, 0)).line_to(iam_v2(30, 40)).end();
+		iam_ease_per_axis pa;
+		char failed[512] = "";
+		for (int pol = iam_policy_crossfade; pol <= iam_policy_queue; pol++) {
+			ImGuiID const id = 7000 + (ImGuiID)pol * 100;
+			for (int f = 0; f < 45; f++) {  // frame 0: first target; then the second target
+				bool const second = f > 0;
+				begin_frame();
+				float const vf = iam_tween_float(id, 1, second ? 7.5f : 2.0f, 0.25f, lin, pol, dt);
+				iam_vec2 const v2 = iam_tween_vec2(id, 2, second ? iam_v2(3, -4) : iam_v2(1, 1), 0.25f, lin, pol, dt);
+				iam_vec4 const v4 = iam_tween_vec4(id, 3, second ? iam_v4(1, 2, 3, 4) : iam_v4(0, 0, 0, 0), 0.25f, lin, pol, dt);
+				int const vi = iam_tween_int(id, 4, second ? 9 : 1, 0.25f, lin, pol, dt);
+				iam_vec4 vc[5];
+				for (int sp = iam_col_srgb; sp <= iam_col_oklch; sp++)
+					vc[sp] = iam_tween_color(id, 10 + (ImGuiID)sp, second ? iam_v4(0.2f, 0.6f, 0.9f, 0.5f) : iam_v4(1, 0, 0, 1), 0.25f, lin, pol, sp, dt);
+				iam_vec2 const p2 = iam_tween_vec2_per_axis(id, 20, second ? iam_v2(-5, 6) : iam_v2(0, 0), 0.25f, pa, pol, dt);
+				iam_vec4 const p4 = iam_tween_vec4_per_axis(id, 21, second ? iam_v4(5, 6, 7, 8) : iam_v4(0, 0, 0, 0), 0.25f, pa, pol, dt);
+				iam_vec4 const pc = iam_tween_color_per_axis(id, 22, second ? iam_v4(0.1f, 0.2f, 0.3f, 0.4f) : iam_v4(1, 1, 1, 1), 0.25f, pa, pol, iam_col_oklab, dt);
+				iam_vec2 const pp = iam_tween_path(id, 23, ImHashStr("land_path"), 0.25f, lin, pol, dt);
+				end_frame();
+				if (f == 44) {
+					auto fail = [&](char const* what) { size_t l = strlen(failed); snprintf(failed + l, sizeof(failed) - l, "%s/%d ", what, pol); };
+					if (vf != 7.5f) fail("float");
+					if (!(v2.x == 3 && v2.y == -4)) fail("vec2");
+					if (!(v4.x == 1 && v4.y == 2 && v4.z == 3 && v4.w == 4)) fail("vec4");
+					if (vi != 9) fail("int");
+					for (int sp = iam_col_srgb; sp <= iam_col_oklch; sp++)
+						if (!(near(vc[sp].x, 0.2f, 1e-5f) && near(vc[sp].y, 0.6f, 1e-5f) && near(vc[sp].z, 0.9f, 1e-5f) && vc[sp].w == 0.5f)) fail("color");
+					if (!(p2.x == -5 && p2.y == 6)) fail("vec2_per_axis");
+					if (!(p4.x == 5 && p4.y == 6 && p4.z == 7 && p4.w == 8)) fail("vec4_per_axis");
+					if (!(near(pc.x, 0.1f, 1e-5f) && near(pc.y, 0.2f, 1e-5f) && near(pc.z, 0.3f, 1e-5f) && near(pc.w, 0.4f, 1e-5f))) fail("color_per_axis");
+					if (!(near(pp.x, 30, 1e-4f) && near(pp.y, 40, 1e-4f))) fail("path");
+				}
+			}
+		}
+		CHECK(failed[0] == 0, "every tween type lands on its target (failed: %s)", failed);
+	}
+
 	// ---------------- Transform tween: rotation follows its mode, also after a retarget ----------------
 	{
 		float const two_pi = 6.2831853f;
