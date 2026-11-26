@@ -4195,12 +4195,15 @@ static void eval_iam_track(iam_track const& trk, float t, iam_instance_data* ins
 }
 
 // Sort keyframes by time
-static int cmp_keyframe(void const* a, void const* b) {
-	keyframe const* A = (keyframe const*)a;
-	keyframe const* B = (keyframe const*)b;
+// Key order: by time, then as added (qsort is not stable everywhere: the MSVC one reorders equal times,
+// which reordered tracks starting at the same time)
+struct key_order { float time; int index; };
+static int cmp_key_order(void const* a, void const* b) {
+	key_order const* A = (key_order const*)a;
+	key_order const* B = (key_order const*)b;
 	if (A->time < B->time) return -1;
 	if (A->time > B->time) return 1;
-	return 0;
+	return (A->index > B->index) - (A->index < B->index);
 }
 
 } // namespace iam_clip_detail
@@ -4796,7 +4799,14 @@ void iam_clip::end() {
 
 	// Sort keyframes by time
 	if (clip->build_keys.Size > 1) {
-		qsort(clip->build_keys.Data, clip->build_keys.Size, sizeof(keyframe), cmp_keyframe);
+		ImVector<key_order> order;
+		order.resize(clip->build_keys.Size);
+		for (int i = 0; i < order.Size; i++) { order[i].time = clip->build_keys[i].time; order[i].index = i; }
+		qsort(order.Data, (size_t)order.Size, sizeof(key_order), cmp_key_order);
+		ImVector<keyframe> sorted;
+		sorted.resize(order.Size);
+		for (int i = 0; i < order.Size; i++) sorted[i] = clip->build_keys[order[i].index];
+		clip->build_keys.swap(sorted);
 	}
 
 	// Build iam_tracks by grouping keyframes by (channel, type)
