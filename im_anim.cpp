@@ -7713,8 +7713,9 @@ static ImVec2 iam_tween_path_morph_impl(ImGuiID id, ImGuiID channel_id, ImGuiID 
 	morph_state* ms = get_morph_state(id, channel_id);
 
 	// Use separate float tweens for path progress and blend
-	ImGuiID path_ch = ImHashStr("_morph_path", 0, channel_id);
-	ImGuiID blend_ch = ImHashStr("_morph_blend", 0, channel_id);
+	static ImGuiID const seed_path = ImHashStr("_morph_path"), seed_blend = ImHashStr("_morph_blend");
+	ImGuiID path_ch = make_key(channel_id, seed_path);
+	ImGuiID blend_ch = make_key(channel_id, seed_blend);
 
 	// Animate path progress (0 to 1)
 	ImGuiID path_key = make_key(id, path_ch);
@@ -7722,7 +7723,7 @@ static ImVec2 iam_tween_path_morph_impl(ImGuiID id, ImGuiID channel_id, ImGuiID 
 
 	// Check if path tween needs update
 	float path_target = 1.0f;
-	if (path_c->target != path_target || path_c->progress() >= 1.0f) {
+	if (path_c->target != path_target) {  // a finished tween lands in tick()
 		if (policy == iam_policy_cut) {
 			path_c->current = 0.0f;
 			path_c->set(path_target, dur, path_ease, policy);
@@ -7737,7 +7738,7 @@ static ImVec2 iam_tween_path_morph_impl(ImGuiID id, ImGuiID channel_id, ImGuiID 
 	float_chan* blend_c = g_float.get(blend_key);
 
 	// Check if blend tween needs update
-	if (fabsf(blend_c->target - target_blend) > 1e-6f || blend_c->progress() >= 1.0f) {
+	if (fabsf(blend_c->target - target_blend) > 1e-6f) {
 		if (policy == iam_policy_cut) {
 			blend_c->current = blend_c->start = blend_c->target = target_blend;
 			blend_c->sleeping = 1;

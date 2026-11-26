@@ -103,6 +103,18 @@ int main() {
 	CHECK(fabsf(mn.y - 25) < 2.5f && fabsf(mx.y - 25) < 2.5f, "morph draw halfway between paths (y %.1f..%.1f)", mn.y, mx.y);
 	end_frame();
 
+	// --- Path morph tween: blend and path progress land on their targets
+	{
+		iam_ease_desc const lin = iam_ease_preset(iam_ease_linear);
+		iam_vec2 pm = iam_v2(0, 0);
+		for (int f = 0; f < 40; f++) {
+			begin_frame();
+			pm = iam_tween_path_morph(7, 1, ImHashStr("p"), ImHashStr("q"), 1.0f, 0.25f, lin, lin, iam_policy_crossfade, dt);
+			end_frame();
+		}
+		CHECK(iam_get_morph_blend(7, 1) == 1.0f && fabsf(pm.x - 100) < 1e-3f && fabsf(pm.y - 150) < 1e-3f, "morph tween lands: blend %.6f, point (%.3f, %.3f)", iam_get_morph_blend(7, 1), pm.x, pm.y);
+	}
+
 	// --- Dashed / trail strokes on a straight path (0,0) -> (100,0)
 	iam_path::begin(ImHashStr("line"), iam_v2(0, 0)).line_to(iam_v2(100, 0)).end();
 	begin_frame();
