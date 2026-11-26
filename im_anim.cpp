@@ -12112,11 +12112,10 @@ bool iam_get_blended_vec4(ImGuiID instance_id, ImGuiID channel, iam_vec4* out) {
 	X(machines, iam_state_detail::g_machines) \
 	X(clip_sys, iam_clip_detail::g_clip_sys) \
 	X(layer_state, g_layer_state) \
-	X(osc_map, iam_osc_detail::g_osc_map) \
-	X(shake_map, iam_shake_detail::g_shake_map) \
+	X(osc_pool, iam_osc_detail::g_osc_pool) \
+	X(shake_pool, iam_shake_detail::g_shake_pool) \
 	X(scroll_anims, iam_scroll_detail::g_scroll_anims) \
 	X(paths, iam_path_detail::g_paths) \
-	X(path_map, iam_path_detail::g_path_map) \
 	X(building_path, iam_path_detail::g_building_path) \
 	X(building_path_id, iam_path_detail::g_building_path_id) \
 	X(current_point, iam_path_detail::g_current_point) \
