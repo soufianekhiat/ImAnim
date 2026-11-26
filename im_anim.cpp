@@ -764,9 +764,14 @@ static ImVec4 lerp_color(ImVec4 a_srgb, ImVec4 b_srgb, float t, int space) {
 // Channel state (per key) and pools (iam_pool)
 // ----------------------------------------------------
 
+// Channel key from (id, channel): splitmix64's finalizer, a few multiplies where ImHashData's CRC32
+// walks a byte table (keys only live in the pools, never stored or shown)
 static ImGuiID make_key(ImGuiID id, ImGuiID ch) {
-	struct { ImGuiID a, b; } k = { id, ch };
-	return ImHashData(&k, sizeof(k));
+	ImU64 x = ((ImU64)id << 32) | ch;
+	x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+	x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+	x ^= x >> 31;
+	return (ImGuiID)(x ^ (x >> 32));
 }
 
 // Forward declare global time for channels to use
