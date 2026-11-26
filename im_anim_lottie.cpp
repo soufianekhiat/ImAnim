@@ -1346,8 +1346,13 @@ struct paint_eval {
 	paint_t const* p;
 	ImVec2 dir;
 	float inv_len2, inv_r;
+	float pm[MAX_STOPS][4];  // stop colours, premultiplied
 	void init(paint_t const* paint) {
 		p = paint;
+		for (int i = 0; i < p->n; ++i) {
+			float const* c = p->rgba[i];
+			pm[i][0] = c[0] * c[3]; pm[i][1] = c[1] * c[3]; pm[i][2] = c[2] * c[3]; pm[i][3] = c[3];
+		}
 		dir = ImVec2(p->p1.x - p->p0.x, p->p1.y - p->p0.y);
 		float const l2 = dir.x * dir.x + dir.y * dir.y;
 		inv_len2 = l2 > 0.0f ? 1.0f / l2 : 0.0f;
@@ -1373,11 +1378,10 @@ struct paint_eval {
 		int const n = p->n;
 		int i = 0;
 		while (i < n && p->off[i] <= t) ++i;
-		float const* a = p->rgba[ImClamp(i - 1, 0, n - 1)];
-		float const* b = p->rgba[ImClamp(i, 0, n - 1)];
+		float const* pa = pm[ImClamp(i - 1, 0, n - 1)];
+		float const* pb = pm[ImClamp(i, 0, n - 1)];
 		float u = 0.0f;
 		if (i > 0 && i < n) { float const span = p->off[i] - p->off[i - 1]; u = span > 0.0f ? (t - p->off[i - 1]) / span : 1.0f; }
-		float pa[4] = { a[0] * a[3], a[1] * a[3], a[2] * a[3], a[3] }, pb[4] = { b[0] * b[3], b[1] * b[3], b[2] * b[3], b[3] };
 		for (int k = 0; k < 4; ++k) out[k] = pa[k] + (pb[k] - pa[k]) * u;
 	}
 	ImU32 color_u32(float t, float coverage) const {
@@ -1530,7 +1534,7 @@ static void span_difference(ImVector<span> const& a, ImVector<span> const& b, Im
 
 struct fill_scratch {
 	ImVector<fill_edge> edges;
-	ImVector<float> ys, sub_ys;
+	ImVector<float> ys, y1s, sub_ys;
 	ImVector<int> active;
 	ImVector<slab_edge> slab;
 	ImVector<span> prev_bottom, cur_top, cur_bottom, diff;
@@ -1549,8 +1553,9 @@ static void fill_segments(ImDrawList* dl, ImVec2 const* seg_pts, int seg_count, 
 	static fill_scratch S;
 	ImVector<fill_edge>& edges = S.edges;
 	ImVector<float>& ys = S.ys;
+	ImVector<float>& y1s = S.y1s;
 	edges.resize(0);
-	ys.resize(0);
+	y1s.resize(0);
 	ImRect subj(ImVec2(FLT_MAX, FLT_MAX), ImVec2(-FLT_MAX, -FLT_MAX));
 	auto add_edges = [&](ImVec2 const* pts, int count, int set) {
 		for (int i = 0; i < count; ++i) {
@@ -1563,8 +1568,7 @@ static void fill_segments(ImDrawList* dl, ImVec2 const* seg_pts, int seg_count, 
 			else           { e.x0 = b.x; e.y0 = b.y; e.x1 = a.x; e.y1 = a.y; e.dir = -1; }
 			e.set = set;
 			edges.push_back(e);
-			ys.push_back(e.y0);
-			ys.push_back(e.y1);
+			y1s.push_back(e.y1);
 		}
 	};
 	add_edges(seg_pts, seg_count, 0);
@@ -1579,14 +1583,18 @@ static void fill_segments(ImDrawList* dl, ImVec2 const* seg_pts, int seg_count, 
 	}
 
 	ImVec4 const clip = dl->_CmdHeader.ClipRect;
-	sort_inline(ys.Data, ys.Size, [](float a, float b) { return a < b; });
+	sort_inline(edges.Data, edges.Size, [](fill_edge const& a, fill_edge const& b) { return a.y0 < b.y0; });
+	sort_inline(y1s.Data, y1s.Size, [](float a, float b) { return a < b; });
 	{
-		// Exact dedupe: every endpoint must be a slab boundary
-		int w = 0;
-		for (int i = 0; i < ys.Size; ++i) if (w == 0 || ys[i] != ys[w - 1]) ys[w++] = ys[i];
+		// Slab boundaries: every endpoint, sorted (merge of the sorted y0 and y1) and exactly deduped
+		ys.resize(edges.Size * 2);
+		int w = 0, i0 = 0, i1 = 0;
+		while (i0 < edges.Size || i1 < y1s.Size) {
+			float const y = (i1 >= y1s.Size || (i0 < edges.Size && edges[i0].y0 <= y1s[i1])) ? edges[i0++].y0 : y1s[i1++];
+			if (w == 0 || y != ys[w - 1]) ys[w++] = y;
+		}
 		ys.resize(w);
 	}
-	sort_inline(edges.Data, edges.Size, [](fill_edge const& a, fill_edge const& b) { return a.y0 < b.y0; });
 
 	fill_writer& w = S.w;
 	w.dl = dl;
