@@ -6338,16 +6338,9 @@ struct osc_state {
 	osc_state() : time(0), last_frame(0) {}
 };
 
-static ImGuiStorage g_osc_map;
+static iam_pool<osc_state> g_osc_pool;
 
-static osc_state* get_osc(ImGuiID id) {
-	osc_state* s = (osc_state*)g_osc_map.GetVoidPtr(id);
-	if (!s) {
-		s = IM_NEW(osc_state)();
-		g_osc_map.SetVoidPtr(id, s);
-	}
-	return s;
-}
+static osc_state* get_osc(ImGuiID id) { return g_osc_pool.GetOrAddByKey(id); }
 
 static float eval_wave(int wave_type, float t) {
 	// t is in [0, 1) representing one period
@@ -6488,16 +6481,9 @@ struct shake_state {
 	}
 };
 
-static ImGuiStorage g_shake_map;
+static iam_pool<shake_state> g_shake_pool;
 
-static shake_state* get_shake(ImGuiID id) {
-	shake_state* s = (shake_state*)g_shake_map.GetVoidPtr(id);
-	if (!s) {
-		s = IM_NEW(shake_state)();
-		g_shake_map.SetVoidPtr(id, s);
-	}
-	return s;
-}
+static shake_state* get_shake(ImGuiID id) { return g_shake_pool.GetOrAddByKey(id); }
 
 // Simple pseudo-random based on ID and time
 static float hash_noise(unsigned int seed) {
