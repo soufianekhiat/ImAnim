@@ -2835,43 +2835,35 @@ struct ctx {
 		}
 		if (np % 2 == 1 && np < 8) { for (int i = 0; i < np; i++) pattern[np + i] = pattern[i]; np *= 2; }  // odd patterns repeat twice
 		if (fast && np == 0 && (col >> IM_COL32_A_SHIFT) == 0xFF && hw >= 0.5f) {
-			// Opaque, undashed, no sharp turn: Dear ImGui's thick polyline (shared joints, no overlap)
-			ImVector<ImVec2>& lines = segs;  // reused as a flat list of the flattened contours
-			static ImVector<int> counts;
-			counts.resize(0);
-			bool ok = true;
-			for (int c = 0; c < g.cs.Size && ok; c++) {
+			// Opaque and undashed: each contour with no sharp turn is Dear ImGui's thick polyline (shared
+			// joints, no overlap); the others take the exact outline (opaque, so overlapping them is invisible)
+			for (int c = 0; c < g.cs.Size; c++) {
 				flatten_contour(g, g.cs[c], poly, tol);
-				ok = poly.Size >= 2 && smooth_polyline(poly.Data, poly.Size, g.cs[c].closed);
-				for (int i = 0; i < poly.Size; i++) lines.push_back(poly[i]);
-				counts.push_back(poly.Size);
-			}
-			if (ok) {
-				int ofs = 0;
-				for (int c = 0; c < g.cs.Size; c++) {
-					ImVec2* pts = lines.Data + ofs;
-					int const n = counts[c];
-					bool const closed = g.cs[c].closed && n > 2;
-					if (!closed && sh.cap == 3) {
-						// Square caps: extend both ends by half the width
-						for (int e = 0; e < 2; e++) {
-							ImVec2& q = pts[e == 0 ? 0 : n - 1];
-							ImVec2 const r = pts[e == 0 ? 1 : n - 2];
-							float const dx = q.x - r.x, dy = q.y - r.y, l = ImSqrt(dx * dx + dy * dy);
-							if (l > 0.0f) { q.x += dx / l * hw; q.y += dy / l * hw; }
-						}
-					}
-#if IMGUI_VERSION_NUM < 19276  // AddPolyline(): 'thickness' and 'flags' were swapped in Dear ImGui 1.92.8
-					dl->AddPolyline(pts, n, col, closed ? ImDrawFlags_Closed : ImDrawFlags_None, hw * 2.0f);
-#else
-					dl->AddPolyline(pts, n, col, hw * 2.0f, closed ? ImDrawFlags_Closed : ImDrawFlags_None);
-#endif
-					if (!closed && sh.cap == 2) { dl->AddCircleFilled(pts[0], hw, col); dl->AddCircleFilled(pts[n - 1], hw, col); }
-					ofs += n;
+				ImVec2* const pts = poly.Data;
+				int const n = poly.Size;
+				if (n < 2 || !smooth_polyline(pts, n, g.cs[c].closed)) {
+					stroke_polyline(segs, pts, n, g.cs[c].closed, hw, sh.cap, sh.join, sh.miter, tol);
+					continue;
 				}
-				return;
+				bool const closed = g.cs[c].closed && n > 2;
+				if (!closed && sh.cap == 3) {
+					// Square caps: extend both ends by half the width
+					for (int e = 0; e < 2; e++) {
+						ImVec2& q = pts[e == 0 ? 0 : n - 1];
+						ImVec2 const r = pts[e == 0 ? 1 : n - 2];
+						float const dx = q.x - r.x, dy = q.y - r.y, l = ImSqrt(dx * dx + dy * dy);
+						if (l > 0.0f) { q.x += dx / l * hw; q.y += dy / l * hw; }
+					}
+				}
+#if IMGUI_VERSION_NUM < 19276  // AddPolyline(): 'thickness' and 'flags' were swapped in Dear ImGui 1.92.8
+				dl->AddPolyline(pts, n, col, closed ? ImDrawFlags_Closed : ImDrawFlags_None, hw * 2.0f);
+#else
+				dl->AddPolyline(pts, n, col, hw * 2.0f, closed ? ImDrawFlags_Closed : ImDrawFlags_None);
+#endif
+				if (!closed && sh.cap == 2) { dl->AddCircleFilled(pts[0], hw, col); dl->AddCircleFilled(pts[n - 1], hw, col); }
 			}
-			segs.resize(0);
+			if (segs.Size) fill(segs, col, 0, nullptr);
+			return;
 		}
 		for (int c = 0; c < g.cs.Size; c++) {
 			flatten_contour(g, g.cs[c], poly, tol);
