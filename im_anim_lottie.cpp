@@ -1312,6 +1312,36 @@ struct pvert { ImVec2 p; float cov; };
 
 static inline float edge_x_at(fill_edge const& e, float y) { return e.x0 + (e.x1 - e.x0) * ((y - e.y0) / (e.y1 - e.y0)); }
 
+// In-place sort with an inlined comparison (qsort's callback per compare dominated small fills):
+// quicksort with median-of-three, insertion sort below 16 elements, recursing into the smaller half
+template <typename T, typename Less>
+static void sort_inline(T* v, int n, Less less) {
+	while (n > 16) {
+		int const m = n / 2;
+		if (less(v[m], v[0])) ImSwap(v[m], v[0]);
+		if (less(v[n - 1], v[0])) ImSwap(v[n - 1], v[0]);
+		if (less(v[n - 1], v[m])) ImSwap(v[n - 1], v[m]);
+		T const pivot = v[m];
+		int i = 0, j = n - 1;
+		for (;;) {
+			while (less(v[i], pivot)) ++i;
+			while (less(pivot, v[j])) --j;
+			if (i >= j) break;
+			ImSwap(v[i], v[j]);
+			++i; --j;
+		}
+		int const left = j + 1;  // [0, left) <= pivot <= [left, n)
+		if (left < n - left) { sort_inline(v, left, less); v += left; n -= left; }
+		else { sort_inline(v + left, n - left, less); n = left; }
+	}
+	for (int i = 1; i < n; ++i) {
+		T const t = v[i];
+		int j = i - 1;
+		while (j >= 0 && less(t, v[j])) { v[j + 1] = v[j]; --j; }
+		v[j + 1] = t;
+	}
+}
+
 struct paint_eval {
 	paint_t const* p;
 	ImVec2 dir;
@@ -1547,16 +1577,14 @@ static void fill_segments(ImDrawList* dl, ImVec2 const* seg_pts, int seg_count, 
 	}
 
 	ImVec4 const clip = dl->_CmdHeader.ClipRect;
-	ImQsort(ys.Data, (size_t)ys.Size, sizeof(float), [](void const* a, void const* b) -> int {
-		float const fa = *(float const*)a, fb = *(float const*)b; return fa < fb ? -1 : fa > fb ? 1 : 0; });
+	sort_inline(ys.Data, ys.Size, [](float a, float b) { return a < b; });
 	{
 		// Exact dedupe: every endpoint must be a slab boundary
 		int w = 0;
 		for (int i = 0; i < ys.Size; ++i) if (w == 0 || ys[i] != ys[w - 1]) ys[w++] = ys[i];
 		ys.resize(w);
 	}
-	ImQsort(edges.Data, (size_t)edges.Size, sizeof(fill_edge), [](void const* a, void const* b) -> int {
-		float const fa = ((fill_edge const*)a)->y0, fb = ((fill_edge const*)b)->y0; return fa < fb ? -1 : fa > fb ? 1 : 0; });
+	sort_inline(edges.Data, edges.Size, [](fill_edge const& a, fill_edge const& b) { return a.y0 < b.y0; });
 
 	fill_writer& w = S.w;
 	w.dl = dl;
@@ -1762,8 +1790,7 @@ static void fill_segments(ImDrawList* dl, ImVec2 const* seg_pts, int seg_count, 
 			for (int k = 0; k < slab.Size; ++k) active[k] = slab[k].id;  // carry the order to the next slab
 		sub_ys.push_back(yb);
 		if (sub_ys.Size > 2)
-			ImQsort(sub_ys.Data, (size_t)sub_ys.Size, sizeof(float), [](void const* a, void const* b) -> int {
-				float const fa = *(float const*)a, fb = *(float const*)b; return fa < fb ? -1 : fa > fb ? 1 : 0; });
+			sort_inline(sub_ys.Data, sub_ys.Size, [](float a, float b) { return a < b; });
 		for (int s = 0; s + 1 < sub_ys.Size; ++s)
 			if (sub_ys[s + 1] - sub_ys[s] > 1e-5f) emit_slab(sub_ys[s], sub_ys[s + 1]);
 	}
