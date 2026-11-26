@@ -129,8 +129,10 @@ one draw in five and replays the others, instead of interpolating between frames
 shared RGBA texture pages, then draws it as one textured quad: icons and widgets that
 play continuously stop rebuilding geometry every frame (the 7 demo files drawn 4 times
 at 96 px: 414 us -> 4 us per frame). It needs Dear ImGui 1.92+ with a backend that sets
-`ImGuiBackendFlags_RendererHasTextures`; otherwise, and for sizes whose frames would not
-fit in half the pages, the animation is drawn live.
+`ImGuiBackendFlags_RendererHasTextures`; otherwise, and for a size larger than a page,
+the animation is drawn live. When all the frames of a size would not fit in half the pages
+(a Lottie filling a large window), only a frame drawn again on the next ImGui frame is
+rasterized: a paused or slow animation is still cached, playback at that size stays live.
 
 ```cpp
 iam_lottie_set_atlas(icon, true);
@@ -150,6 +152,8 @@ iam_lottie_atlas_configure(cfg);
   `settle_seconds`, or at once when it is more than twice or under half the size shown.
   Meanwhile the nearest size already rasterized is drawn scaled; frames not rasterized
   yet are drawn live. Each animation keeps its two most recently used sizes.
+  A window that keeps resizing therefore shows a scaled version of the last size held
+  and costs one quad per draw; a page whose sizes are all gone is reused at once.
 - Frames with something the rasterizer cannot reproduce (a renderer hook drawing
   with its own textures or callbacks) stay live.
 - Built with `IAM_LOTTIE_IMPLATFORM` and ImPlatform 3.0+, the pages are render

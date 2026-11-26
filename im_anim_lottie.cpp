@@ -276,6 +276,7 @@ struct iam_lottie {
 	mutable ImVector<iam_lottie_atlas_entry*> atlas;
 	mutable int atlas_req_w, atlas_req_h;
 	mutable double atlas_req_since;
+	mutable int atlas_last_f, atlas_last_seen;   // file frame drawn last, and its ImGui frame (sparse sizes rasterize repeats)
 };
 
 namespace iam_lottie_detail {
@@ -3481,12 +3482,24 @@ static void raster_triangle(raster_target const& T, int cx0, int cy0, int cx1, i
 		c[i][2] = ((col >> IM_COL32_B_SHIFT) & 0xFF) / 255.0f; c[i][3] = ((col >> IM_COL32_A_SHIFT) & 0xFF) / 255.0f;
 	}
 	float const inv_area = 1.0f / (float)area;
+	// Per row, the span where an edge holds: E(x) = E(x0) - dy * 16 * (x - x0) >= -bias (thin diagonal
+	// fringe triangles would otherwise test their whole bounding box)
+	auto floor_div = [](long long a, long long b) { long long q = a / b; return (q * b != a && ((a < 0) != (b < 0))) ? q - 1 : q; };
+	auto clip_span = [&](edge const& E, long long e_row, int* lo, int* hi) {
+		long long const d = -E.dy * 16, need = -(long long)E.bias - e_row;  // need: what d * (x - x0) must reach
+		if (d == 0) { if (need > 0) *hi = *lo - 1; return; }
+		if (d > 0) *lo = ImMax(*lo, x0 + (int)ImMin(floor_div(need + d - 1, d), (long long)(x1 - x0)));
+		else *hi = ImMin(*hi, x0 + (int)ImMax(floor_div(need, d), (long long)-1));
+	};
 	long long rA = eA.e, rB = eB.e, rC = eC.e;
 	for (int y = y0; y < y1; y++, rA += eA.dx * 16, rB += eB.dx * 16, rC += eC.dx * 16) {
-		long long wA = rA, wB = rB, wC = rC;
-		float* p = T.px + ((size_t)y * T.w + x0) * 4;
-		for (int x = x0; x < x1; x++, wA -= eA.dy * 16, wB -= eB.dy * 16, wC -= eC.dy * 16, p += 4) {
-			if (wA + eA.bias < 0 || wB + eB.bias < 0 || wC + eC.bias < 0) continue;
+		int xs = x0, xe = x1 - 1;
+		clip_span(eA, rA, &xs, &xe); clip_span(eB, rB, &xs, &xe); clip_span(eC, rC, &xs, &xe);
+		if (xs > xe) continue;
+		long long wA = rA - eA.dy * 16 * (xs - x0), wB = rB - eB.dy * 16 * (xs - x0), wC = rC - eC.dy * 16 * (xs - x0);
+		float* p = T.px + ((size_t)y * T.w + xs) * 4;
+		for (int x = xs; x <= xe; x++, wA -= eA.dy * 16, wB -= eB.dy * 16, wC -= eC.dy * 16, p += 4) {
+			if (wA + eA.bias < 0 || wB + eB.bias < 0 || wC + eC.bias < 0) continue;  // rounding guard
 			float const la = (float)wA * inv_area, lb = (float)wB * inv_area, lc = 1.0f - la - lb;
 			float s[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
 			if (tex) sample_font(tex, A->uv.x * la + B->uv.x * lb + C->uv.x * lc, A->uv.y * la + B->uv.y * lb + C->uv.y * lc, s);
@@ -3548,6 +3561,7 @@ struct atlas_page {
 	bool clear;                    // GPU: the next render pass into the page clears it first
 	ImVector<atlas_shelf> shelves;
 	int next_y;
+	int live;                      // slots of existing sizes in the page: reset as soon as it is 0
 	int last_used;                 // ImGui frame
 	bool alive() const { return tex != nullptr || rt != ImTextureID_Invalid; }
 };
@@ -3630,10 +3644,35 @@ static void atlas_forget_page(int page) {  // slots on the page are no longer va
 			for (int s = 0; s < E->slots.Size; s++)
 				if (E->slots[s].page == page) { E->slots[s].page = -1; E->baked--; }
 		}
+	s_atlas.pages[page].live = 0;
+}
+
+// Empties a page for new slots (its texels are cleared, or will be by its next render pass)
+static void atlas_clear_page(atlas_page& pg) {
+	if (pg.tex) {
+		memset(pg.tex->Pixels, 0, (size_t)pg.tex->Width * pg.tex->Height * 4);
+		if (pg.tex->UsedRect.w > 0) queue_upload(pg.tex, pg.tex->UsedRect.x, pg.tex->UsedRect.y, pg.tex->UsedRect.w, pg.tex->UsedRect.h);
+	}
+	pg.clear = true;
+	pg.shelves.clear();
+	pg.next_y = 0;
+	pg.live = 0;
+}
+
+// Deletes a size; a page left without slots is reclaimed at once (not the page of this frame's render
+// pass, whose queued geometry may still cover it)
+static void atlas_free_entry(iam_lottie_atlas_entry* E) {
+	for (int s = 0; s < E->slots.Size; s++) {
+		int const p = E->slots[s].page;
+		if (p < 0) continue;
+		atlas_page& pg = s_atlas.pages[p];
+		if (--pg.live == 0 && pg.alive() && !(p == s_atlas.pass_page && s_atlas.pass_frame == s_atlas.frame)) atlas_clear_page(pg);
+	}
+	IM_DELETE(E);
 }
 
 static void atlas_drop_entries(iam_lottie* anim) {
-	for (int e = 0; e < anim->atlas.Size; e++) IM_DELETE(anim->atlas[e]);
+	for (int e = 0; e < anim->atlas.Size; e++) atlas_free_entry(anim->atlas[e]);
 	anim->atlas.clear();
 }
 
@@ -3648,7 +3687,7 @@ static bool atlas_alloc(int w, int h, atlas_slot* out, int only_page = -1) {
 			if (!pg.alive() || (only_page >= 0 && p != only_page)) continue;
 			for (int s = 0; s < pg.shelves.Size; s++) {
 				atlas_shelf& S = pg.shelves[s];
-				if (S.h >= sh && S.h <= sh * 2 && S.x + w <= P) { *out = { (short)p, (unsigned short)S.x, (unsigned short)S.y, 0 }; S.x += w; pg.last_used = s_atlas.frame; return true; }
+				if (S.h >= sh && S.h <= sh * 2 && S.x + w <= P) { *out = { (short)p, (unsigned short)S.x, (unsigned short)S.y, 0 }; S.x += w; pg.last_used = s_atlas.frame; pg.live++; return true; }
 			}
 			if (pg.next_y + sh <= P) {
 				atlas_shelf const S = { pg.next_y, sh, w };
@@ -3656,6 +3695,7 @@ static bool atlas_alloc(int w, int h, atlas_slot* out, int only_page = -1) {
 				pg.next_y += sh;
 				*out = { (short)p, 0, (unsigned short)S.y, 0 };
 				pg.last_used = s_atlas.frame;
+				pg.live++;
 				return true;
 			}
 		}
@@ -3679,6 +3719,7 @@ static bool atlas_alloc(int w, int h, atlas_slot* out, int only_page = -1) {
 				ImGui::RegisterUserTexture(pg.tex);
 			}
 			pg.next_y = 0;
+			pg.live = 0;
 			pg.last_used = s_atlas.frame;
 			s_atlas.pages.push_back(pg);
 			continue;
@@ -3687,15 +3728,8 @@ static bool atlas_alloc(int w, int h, atlas_slot* out, int only_page = -1) {
 		for (int p = 0; p < s_atlas.pages.Size; p++)
 			if (s_atlas.pages[p].alive() && s_atlas.pages[p].last_used != s_atlas.frame && (lru < 0 || s_atlas.pages[p].last_used < s_atlas.pages[lru].last_used)) lru = p;
 		if (lru < 0) return false;
-		atlas_page& pg = s_atlas.pages[lru];
 		atlas_forget_page(lru);
-		if (pg.tex) {
-			memset(pg.tex->Pixels, 0, (size_t)P * P * 4);
-			if (pg.tex->UsedRect.w > 0) queue_upload(pg.tex, pg.tex->UsedRect.x, pg.tex->UsedRect.y, pg.tex->UsedRect.w, pg.tex->UsedRect.h);
-		}
-		pg.clear = true;
-		pg.shelves.clear();
-		pg.next_y = 0;
+		atlas_clear_page(s_atlas.pages[lru]);
 		s_atlas.stats.evictions++;
 	}
 	return false;
@@ -3837,12 +3871,15 @@ static bool atlas_draw(ImDrawList* dl, iam_lottie const* anim, float frame, ImVe
 	int const w = (int)ImFloor(anim->w * k * fbs + 0.5f), h = (int)ImFloor(anim->h * k * fbs + 0.5f);
 	int const frames = ImMax(1, (int)ImCeil(anim->op - anim->ip - 1e-3f));
 	int const P = s_atlas_cfg.page_size;
-	// Too small, too large for a page, or all frames would take more than half the pages: live
-	if (w < 1 || h < 1 || w + 2 > P || h + 2 > P || (double)(w + 2) * ((h + 9) & ~7) * frames > 0.5 * P * P * ImMax(1, s_atlas_cfg.max_pages)) {
-		s_atlas.stats.live++;
-		return false;
-	}
+	// Too small or too large for a page: live
+	if (w < 1 || h < 1 || w + 2 > P || h + 2 > P) { s_atlas.stats.live++; return false; }
 	int const f = ImClamp((int)ImFloor(frame - anim->ip + 1e-3f), 0, frames - 1);
+	// Sparse: all the frames would take more than half the pages. Only a frame drawn again (paused, slow) is
+	// rasterized, and no frame ahead: playing through stays live instead of evicting pages every loop.
+	bool const sparse = (double)(w + 2) * ((h + 9) & ~7) * frames > 0.5 * P * P * ImMax(1, s_atlas_cfg.max_pages);
+	bool const repeated = anim->atlas_last_f == f && anim->atlas_last_seen == s_atlas.frame - 1;
+	anim->atlas_last_f = f;
+	anim->atlas_last_seen = s_atlas.frame;
 	// Pixel-aligned quad over the composition box
 	ImVec2 const o((pos.x + (size.x - anim->w * k) * 0.5f) * fbs, (pos.y + (size.y - anim->h * k) * 0.5f) * fbs);
 	ImVec2 const p0(ImFloor(o.x + 0.5f) / fbs, ImFloor(o.y + 0.5f) / fbs);
@@ -3854,7 +3891,7 @@ static bool atlas_draw(ImDrawList* dl, iam_lottie const* anim, float frame, ImVe
 	for (int i = anim->atlas.Size - 1; i >= 0; i--) {
 		iam_lottie_atlas_entry* E = anim->atlas[i];
 		if (E->render_fn != s_render_fn || E->render_user != s_render_user || E->slots.Size != frames) {  // renderer hook changed
-			IM_DELETE(E);
+			atlas_free_entry(E);
 			anim->atlas.erase(anim->atlas.Data + i);
 			continue;
 		}
@@ -3871,7 +3908,7 @@ static bool atlas_draw(ImDrawList* dl, iam_lottie const* anim, float frame, ImVe
 				int old = 0;
 				for (int i = 1; i < anim->atlas.Size; i++) if (anim->atlas[i]->last_used < anim->atlas[old]->last_used) old = i;
 				if (anim->atlas[old] == nearest) nearest = nullptr;
-				IM_DELETE(anim->atlas[old]);
+				atlas_free_entry(anim->atlas[old]);
 				anim->atlas.erase(anim->atlas.Data + old);
 			}
 			exact = IM_NEW(iam_lottie_atlas_entry)();
@@ -3888,7 +3925,8 @@ static bool atlas_draw(ImDrawList* dl, iam_lottie const* anim, float frame, ImVe
 		exact->last_used = s_atlas.frame;
 		// Rasterize under the frame budget: this frame first, then the following ones (at least one per ImGui frame)
 		double const t0 = atlas_now_ms();
-		for (int i = 0; i < frames && !exact->failed && exact->baked < frames; i++) {
+		int const ahead = sparse ? (repeated ? 1 : 0) : frames;
+		for (int i = 0; i < ahead && !exact->failed && exact->baked < frames; i++) {
 			int const g = (f + i) % frames;
 			if (exact->slots[g].page >= 0) continue;
 			if (s_atlas.baked_this_frame > 0 && s_atlas.bake_ms + (atlas_now_ms() - t0) >= s_atlas_cfg.bake_budget_ms) break;
@@ -3979,6 +4017,7 @@ iam_lottie* iam_lottie_load_from_memory(char const* json, size_t size) {
 	L->atlas_enabled = false;
 	L->atlas_req_w = L->atlas_req_h = 0;
 	L->atlas_req_since = 0.0;
+	L->atlas_last_f = L->atlas_last_seen = -1;
 	memset(L->seen, 0xFF, sizeof(L->seen));  // no key matches NaN frames
 	L->w = (float)doc.num(root, "w", 0.0);
 	L->h = (float)doc.num(root, "h", 0.0);

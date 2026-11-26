@@ -680,6 +680,21 @@ int main() {
 		v0 = g_dl->VtxBuffer.Size;
 		iam_lottie_draw(g_dl, a, 0.0f, iam_v2(0, 0));
 		CHECK(live_no_tex && g_dl->VtxBuffer.Size - v0 > 4 && iam_lottie_atlas_get_stats().sizes == 0, "off / no texture support: drawn live");
+		// Sparse: the frames of a size do not all fit (60 frames of 200 px in one 512 px page): only a frame
+		// drawn again on the next ImGui frame is rasterized, so a paused animation is cached and playback stays live
+		iam_lottie_atlas_config small;
+		small.page_size = 512; small.max_pages = 1;
+		iam_lottie_atlas_configure(small);
+		iam_lottie_set_atlas(a, true);
+		auto quad_draw = [&](float t) { int const n = g_dl->VtxBuffer.Size; iam_lottie_draw(g_dl, a, t, iam_v2(0, 0)); return g_dl->VtxBuffer.Size - n == 4; };
+		ImGui::EndFrame(); ImGui::NewFrame(); g_dl = ImGui::GetForegroundDrawList();
+		bool const first = quad_draw(0.5f);
+		ImGui::EndFrame(); ImGui::NewFrame(); g_dl = ImGui::GetForegroundDrawList();
+		bool const again = quad_draw(0.5f);
+		ImGui::EndFrame(); ImGui::NewFrame(); g_dl = ImGui::GetForegroundDrawList();
+		bool const next = quad_draw(1.0f);
+		CHECK(!first && again && !next, "sparse size: live, then the repeated frame from the atlas, a new frame live (%d %d %d)", first, again, next);
+		iam_lottie_atlas_configure(iam_lottie_atlas_config());
 		iam_lottie_free(a);
 		iam_lottie_atlas_clear();
 		CHECK(iam_lottie_atlas_get_stats().pages == 0, "clear releases the pages");
