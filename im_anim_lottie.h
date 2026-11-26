@@ -66,6 +66,8 @@ struct iam_lottie_atlas_config {
 	int   max_pages = 4;            // beyond it the least recently used page is cleared and reused
 	float bake_budget_ms = 2.0f;    // rasterization time per ImGui frame (at least one frame is rasterized)
 	float settle_seconds = 0.3f;    // a new size waits this long before it is rasterized
+	bool  gpu = true;               // built with IAM_LOTTIE_IMPLATFORM (ImPlatform 3.0+): pages are render textures rasterized
+	                                // by the GPU through ImPlatform render passes (CPU pages when the backend refuses them)
 };
 IM_ANIM_API void         iam_lottie_atlas_configure(iam_lottie_atlas_config const& config);  // clears the atlas
 IM_ANIM_API void         iam_lottie_atlas_clear();  // drops every rasterized frame; the pages are destroyed by the backend
@@ -75,6 +77,7 @@ struct iam_lottie_atlas_stats {
 	int   hits, scaled, live;       // draws this frame: exact size, nearest size scaled, drawn live
 	int   evictions;                // pages cleared for reuse, since start
 	float bake_ms;                  // rasterization time this frame
+	bool  gpu;                      // pages rasterized on the GPU (ImPlatform render passes)
 };
 IM_ANIM_API iam_lottie_atlas_stats iam_lottie_atlas_get_stats();
 

@@ -152,6 +152,11 @@ iam_lottie_atlas_configure(cfg);
   yet are drawn live. Each animation keeps its two most recently used sizes.
 - Frames with something the rasterizer cannot reproduce (a renderer hook drawing
   with its own textures or callbacks) stay live.
+- Built with `IAM_LOTTIE_IMPLATFORM` and ImPlatform 3.0+, the pages are render
+  textures and the GPU rasterizes the frames through `ImPlatform_QueueRenderPass`
+  (the same geometry; a frame is drawable the ImGui frame after it was queued). A
+  backend that refuses render passes switches the atlas to CPU pages; `cfg.gpu = false`
+  asks for CPU pages.
 - `iam_lottie_atlas_get_stats()` reports pages, sizes, frames and the last frame's
   exact / scaled / live draws and rasterization time. `iam_lottie_atlas_clear()` drops
   everything; the pages are destroyed by the backend.
