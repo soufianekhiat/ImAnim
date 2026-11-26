@@ -173,7 +173,92 @@ ImU32 const ZimaBlue = IM_COL32( 91, 194, 231, 255 );
 ImU32 const AgedCopper = IM_COL32( 204, 120, 88, 255 );
 
 // ----------------------------------------------------
-// Internal: parameterized easing LUT cache (ImPool)
+// iam_pool - ImPool with a hashed key map
+// ----------------------------------------------------
+// Same interface and storage as Dear ImGui's ImPool, but the key -> index map is an open-addressing
+// hash table instead of ImGuiStorage's sorted vector: lookups stay O(1) with tens of thousands of
+// channels, and adding a key no longer shifts the whole map. Like ImGuiStorage, a removed key keeps
+// its slot (index -1) so a sweep over GetMapSize() / TryGetMapData() may call Remove(); the dead
+// slots are dropped when the table grows.
+struct iam_pool_map {
+	struct slot { ImGuiID key; int val_i; };
+	static int const EMPTY = INT_MIN;
+	ImVector<slot> Data;  // capacity is 0 or a power of two
+	int Used;             // slots holding a key (alive or removed)
+
+	iam_pool_map() : Used(0) {}
+	static unsigned home(ImGuiID key, int mask) { return (unsigned)((key * 0x9E3779B1u) >> 7) & (unsigned)mask; }
+	int find(ImGuiID key) const {
+		if (Data.Size == 0) return -1;
+		int const mask = Data.Size - 1;
+		for (unsigned i = home(key, mask);; i = (i + 1) & (unsigned)mask) {
+			slot const& s = Data.Data[i];
+			if (s.val_i == EMPTY) return -1;
+			if (s.key == key) return (int)i;
+		}
+	}
+	int GetInt(ImGuiID key, int default_val) const { int i = find(key); return i < 0 ? default_val : Data.Data[i].val_i; }
+	int* GetIntRef(ImGuiID key, int default_val) {
+		int i = find(key);
+		if (i >= 0) return &Data.Data[i].val_i;
+		if ((Used + 1) * 2 > Data.Size) rehash(Data.Size ? Data.Size * 2 : 16);
+		int const mask = Data.Size - 1;
+		unsigned j = home(key, mask);
+		while (Data.Data[j].val_i != EMPTY) j = (j + 1) & (unsigned)mask;
+		Used++;
+		Data.Data[j].key = key;
+		Data.Data[j].val_i = default_val;
+		return &Data.Data[j].val_i;
+	}
+	void SetInt(ImGuiID key, int val) { *GetIntRef(key, val) = val; }
+	void Clear() { Data.clear(); Used = 0; }
+	void Reserve(int count) { int cap = 16; while (cap < count * 2) cap *= 2; if (cap > Data.Size) rehash(cap); }
+	void rehash(int cap) {
+		ImVector<slot> old;
+		old.swap(Data);
+		int alive = 0;
+		for (int i = 0; i < old.Size; i++) alive += old.Data[i].val_i >= 0;
+		while (cap < (alive + 1) * 2) cap *= 2;  // only grows: callers may hold no slot pointers across this
+		Data.resize(cap);
+		for (int i = 0; i < cap; i++) Data.Data[i].val_i = EMPTY;
+		Used = 0;
+		int const mask = cap - 1;
+		for (int i = 0; i < old.Size; i++) {
+			if (old.Data[i].val_i < 0) continue;
+			unsigned j = home(old.Data[i].key, mask);
+			while (Data.Data[j].val_i != EMPTY) j = (j + 1) & (unsigned)mask;
+			Data.Data[j] = old.Data[i];
+			Used++;
+		}
+	}
+};
+
+template<typename T>
+struct iam_pool {
+	ImVector<T>  Buf;
+	iam_pool_map Map;
+	int          FreeIdx;
+	int          AliveCount;
+
+	iam_pool() { FreeIdx = AliveCount = 0; }
+	~iam_pool() { Clear(); }
+	T*   GetByKey(ImGuiID key)          { int idx = Map.GetInt(key, -1); return idx >= 0 ? &Buf[idx] : NULL; }
+	T*   GetByIndex(int n)              { return &Buf[n]; }
+	int  GetIndex(T const* p) const     { IM_ASSERT(p >= Buf.Data && p < Buf.Data + Buf.Size); return (int)(p - Buf.Data); }
+	T*   GetOrAddByKey(ImGuiID key)     { int* p_idx = Map.GetIntRef(key, -1); if (*p_idx >= 0) return &Buf[*p_idx]; *p_idx = FreeIdx; return Add(); }
+	void Clear()                        { for (int n = 0; n < Map.Data.Size; n++) { int idx = Map.Data[n].val_i; if (idx >= 0) Buf[idx].~T(); } Map.Clear(); Buf.clear(); FreeIdx = AliveCount = 0; }
+	T*   Add()                          { int idx = FreeIdx; if (idx == Buf.Size) { Buf.resize(Buf.Size + 1); FreeIdx++; } else { FreeIdx = *(int*)&Buf[idx]; } IM_PLACEMENT_NEW(&Buf[idx]) T(); AliveCount++; return &Buf[idx]; }
+	void Remove(ImGuiID key, T const* p) { Remove(key, GetIndex(p)); }
+	void Remove(ImGuiID key, int idx)   { Buf[idx].~T(); *(int*)&Buf[idx] = FreeIdx; FreeIdx = idx; Map.SetInt(key, -1); AliveCount--; }
+	void Reserve(int capacity)          { Buf.reserve(capacity); Map.Reserve(capacity); }
+	int  GetAliveCount() const          { return AliveCount; }
+	int  GetBufSize() const             { return Buf.Size; }
+	int  GetMapSize() const             { return Map.Data.Size; }
+	T*   TryGetMapData(int n)           { int idx = Map.Data[n].val_i; return idx >= 0 ? GetByIndex(idx) : NULL; }
+};
+
+// ----------------------------------------------------
+// Internal: parameterized easing LUT cache (iam_pool)
 // ----------------------------------------------------
 namespace iam_detail {
 
@@ -210,7 +295,7 @@ struct ease_lut {
 };
 
 struct ease_lut_pool {
-	ImPool<ease_lut>	pool;
+	iam_pool<ease_lut>	pool;
 	ImGuiStorage		map;
 	int					sample_count;
 	ease_lut_pool() { sample_count = 129; }
@@ -688,7 +773,7 @@ static ImVec4 lerp_color(ImVec4 a_srgb, ImVec4 b_srgb, float t, int space) {
 } // namespace color
 
 // ----------------------------------------------------
-// Channel state (per key) and pools (ImPool)
+// Channel state (per key) and pools (iam_pool)
 // ----------------------------------------------------
 
 static ImGuiID make_key(ImGuiID id, ImGuiID ch) {
@@ -886,7 +971,7 @@ struct color_chan {
 // Per-type pools
 template<typename T>
 struct pool_t {
-	ImPool<T> pool;
+	iam_pool<T> pool;
 	unsigned frame = 0;
 	void begin() { ++frame; }
 	T* get(ImGuiID key) { T* c = pool.GetOrAddByKey(key); c->last_seen_frame = frame; return c; }
@@ -1670,7 +1755,7 @@ namespace iam_spring_detail {
 			for (int i = 0; i < 4; i++) x[i] = v[i] = 0.0f;
 		}
 	};
-	static ImPool<spring_chan> g_springs;
+	static iam_pool<spring_chan> g_springs;
 
 	// Distinct key per value type so a float and a vec2 spring can share (id, channel)
 	static ImGuiID key(ImGuiID id, ImGuiID channel, int n) {
@@ -1907,7 +1992,7 @@ namespace iam_presence_detail {
 		unsigned last_seen_frame;
 		unsigned last_step_frame;
 	};
-	static ImPool<presence_state> g_states;
+	static iam_pool<presence_state> g_states;
 
 	static void gc(unsigned max_age) {
 		for (int i = 0; i < g_states.GetMapSize(); ++i) {
@@ -2085,7 +2170,7 @@ namespace iam_trail_detail {
 		ImVector<sample> samples;  // oldest first
 		unsigned last_seen_frame, last_push_frame;
 	};
-	static ImPool<trail> g_trails;
+	static iam_pool<trail> g_trails;
 
 	static void gc(unsigned max_age) {
 		for (int i = 0; i < g_trails.GetMapSize(); ++i) {
@@ -2145,7 +2230,7 @@ namespace iam_particles_detail {
 		unsigned rng;
 		unsigned last_seen_frame, last_step_frame;
 	};
-	static ImPool<emitter> g_emitters;
+	static iam_pool<emitter> g_emitters;
 
 	static float rnd(unsigned* s) {  // [0,1)
 		unsigned x = *s; x ^= x << 13; x ^= x >> 17; x ^= x << 5; *s = x;
@@ -2346,7 +2431,7 @@ namespace iam_inertia_detail {
 		int mode;
 		unsigned last_seen_frame, last_step_frame;
 	};
-	static ImPool<inertia_state> g_states;
+	static iam_pool<inertia_state> g_states;
 
 	static float snap_axis(float value, float grid, iam_vec2 const* points, int count, int axis, int n) {
 		float best = value;
@@ -2539,7 +2624,7 @@ namespace iam_track_velocity_detail {
 		float prev[2], vel[2];
 		unsigned last_seen_frame, last_step_frame;
 	};
-	static ImPool<track_state> g_states;
+	static iam_pool<track_state> g_states;
 
 	static void update(ImGuiID id, float const* value, int n, float dt, float smoothing, float* out) {
 		ImGuiID k = ImHashData(&n, sizeof(n), id);
@@ -2926,7 +3011,7 @@ namespace iam_state_detail {
 		unsigned last_seen_frame;
 		ImVector<layer> layers;
 	};
-	static ImPool<machine> g_machines;
+	static iam_pool<machine> g_machines;
 
 	static ImGuiID layer_instance(ImGuiID machine_id, ImGuiID clip_id) { return ImHashData(&clip_id, sizeof(clip_id), machine_id ^ 0x5157A7E5u); }
 
@@ -3336,8 +3421,8 @@ namespace iam_clip_detail {
 static struct iam_clip_system {
 	ImVector<iam_clip_data>		clips;
 	ImVector<iam_instance_data>	instances;
-	ImGuiStorage				clip_map;		// clip_id -> index+1
-	ImGuiStorage				inst_map;		// inst_id -> index+1
+	iam_pool_map				clip_map;		// clip_id -> index+1
+	iam_pool_map				inst_map;		// inst_id -> index+1
 	unsigned					frame_counter;
 	bool						initialized;
 
@@ -7022,7 +7107,7 @@ struct path_data {
 };
 
 // Global path storage
-static ImPool<path_data> g_paths;
+static iam_pool<path_data> g_paths;
 static ImGuiStorage g_path_map;
 
 // Currently building path
@@ -7415,7 +7500,7 @@ struct morph_state {
 	ImGuiID last_frame;
 };
 
-static ImPool<morph_state> g_morph_states;
+static iam_pool<morph_state> g_morph_states;
 
 morph_state* get_morph_state(ImGuiID id, ImGuiID channel_id) {
 	ImGuiID key = iam_detail::make_key(id, channel_id);
@@ -8539,7 +8624,7 @@ struct noise_state {
 	ImGuiID last_frame;
 };
 
-static ImPool<noise_state> g_noise_states;
+static iam_pool<noise_state> g_noise_states;
 
 noise_state* get_noise_state(ImGuiID id) {
 	noise_state* s = g_noise_states.GetByKey(id);
@@ -8676,7 +8761,7 @@ struct registered_style {
 	bool valid;
 };
 
-static ImPool<registered_style> g_styles;
+static iam_pool<registered_style> g_styles;
 
 // Style tween state
 struct style_tween_state {
@@ -8689,7 +8774,7 @@ struct style_tween_state {
 	bool active;
 };
 
-static ImPool<style_tween_state> g_style_tweens;
+static iam_pool<style_tween_state> g_style_tweens;
 
 inline float lerp_float(float a, float b, float t) {
 	return a + (b - a) * t;
@@ -8978,7 +9063,7 @@ struct gradient_chan {
 	void tick(float) { evaluate(); }
 };
 
-static ImPool<gradient_chan> g_gradient_pool;
+static iam_pool<gradient_chan> g_gradient_pool;
 static unsigned g_gradient_frame = 0;
 
 } // namespace iam_gradient_detail
@@ -9258,7 +9343,7 @@ struct transform_chan {
 	void tick(float) { evaluate(); }
 };
 
-static ImPool<transform_chan> g_transform_pool;
+static iam_pool<transform_chan> g_transform_pool;
 static unsigned g_transform_frame = 0;
 
 } // namespace iam_transform_detail
