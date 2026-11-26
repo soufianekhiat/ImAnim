@@ -51,6 +51,33 @@ IM_ANIM_API void         iam_lottie_set_cache(iam_lottie* anim, bool enabled);
 // default (in-between frames are interpolated).
 IM_ANIM_API void         iam_lottie_set_frame_snap(iam_lottie* anim, bool enabled);
 
+// Atlas (sprite sheet): draws the file's own frames (time rounded down to 1 / frame rate) as one
+// textured quad, from frames rasterized once per size into shared atlas pages. Needs Dear ImGui
+// 1.92+ with a backend that sets ImGuiBackendFlags_RendererHasTextures; otherwise, and for a size
+// too large for the pages, frames are drawn live. The quad is snapped to the pixel grid and shows
+// only what lies inside the composition box. While the frames of a new size are rasterized (a
+// time budget per ImGui frame), the nearest size already rasterized is drawn scaled, or the frame
+// is drawn live. A new size is rasterized once it has been held for settle_seconds, or at once
+// when it is more than twice or under half the size shown. Off by default.
+IM_ANIM_API void         iam_lottie_set_atlas(iam_lottie* anim, bool enabled);
+
+struct iam_lottie_atlas_config {
+	int   page_size = 2048;         // square pages (RGBA, page_size^2 * 4 bytes each)
+	int   max_pages = 4;            // beyond it the least recently used page is cleared and reused
+	float bake_budget_ms = 2.0f;    // rasterization time per ImGui frame (at least one frame is rasterized)
+	float settle_seconds = 0.3f;    // a new size waits this long before it is rasterized
+};
+IM_ANIM_API void         iam_lottie_atlas_configure(iam_lottie_atlas_config const& config);  // clears the atlas
+IM_ANIM_API void         iam_lottie_atlas_clear();  // drops every rasterized frame; the pages are destroyed by the backend
+
+struct iam_lottie_atlas_stats {
+	int   pages, sizes, frames;     // pages in use, sizes cached (all animations), frames rasterized
+	int   hits, scaled, live;       // draws this frame: exact size, nearest size scaled, drawn live
+	int   evictions;                // pages cleared for reuse, since start
+	float bake_ms;                  // rasterization time this frame
+};
+IM_ANIM_API iam_lottie_atlas_stats iam_lottie_atlas_get_stats();
+
 // GPU fill: build with IAM_LOTTIE_IMPLATFORM (and ImPlatform on the include path, with
 // IM_CURRENT_GFX defined) to fill solid shapes with a winding-number shader through
 // ImPlatform's custom shaders on the D3D10/11/12 backends, and on D3D10/11 to draw layers

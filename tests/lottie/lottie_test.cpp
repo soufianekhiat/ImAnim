@@ -621,6 +621,70 @@ int main() {
 		CHECK(iam_lottie_load("does/not/exist.json") == nullptr, "missing file");
 	}
 
+	// ---------------- Atlas: frames drawn as one quad from rasterized pages ----------------
+	{
+		std::string const s = doc(layer(group(rect(100, 100, 100, 100) + "," + fill(1, 0, 0, 1))));
+		iam_lottie* a = iam_lottie_load_from_memory(s.data(), s.size());
+		// Live reference at 200 px, in its own list (the atlas quad must not cover it)
+		ImDrawList ref(ImGui::GetDrawListSharedData());
+		ref._ResetForNewFrame();
+		ref.Flags = ImDrawListFlags_AntiAliasedLines | ImDrawListFlags_AntiAliasedFill | ImDrawListFlags_AllowVtxOffset;
+		ref.PushTexture(ImGui::GetIO().Fonts->TexRef);
+		ref.PushClipRect(ImVec2(0, 0), ImVec2(800, 600));
+		iam_lottie_draw(&ref, a, 0.0f, iam_v2(0, 0));
+		iam_lottie_set_atlas(a, true);
+		int v0 = g_dl->VtxBuffer.Size;
+		iam_lottie_draw(g_dl, a, 0.0f, iam_v2(0, 0));
+		int ci = g_dl->CmdBuffer.Size - 1;
+		while (ci > 0 && g_dl->CmdBuffer[ci].ElemCount == 0) ci--;  // AddImage leaves an empty command after its own
+		ImDrawCmd const& cmd = g_dl->CmdBuffer[ci];
+		ImTextureData* tex = cmd.TexRef._TexData;
+		bool const quad = g_dl->VtxBuffer.Size - v0 == 4 && tex && tex != ImGui::GetIO().Fonts->TexRef._TexData;
+		CHECK(quad, "atlas: one quad on an atlas page (%d vertices)", g_dl->VtxBuffer.Size - v0);
+		if (quad) {
+			// Baked pixels = the live triangles sampled at pixel centres (alpha within 1 / 255, colour red)
+			ImVec2 const uv0 = g_dl->VtxBuffer[v0].uv;
+			int const px = (int)(uv0.x * tex->Width + 0.5f), py = (int)(uv0.y * tex->Height + 0.5f);
+			float worst = 0.0f;
+			bool red = true;
+			for (int k = 0; k < 2; k++)
+				for (int i = 40; i < 60; i++) {
+					int const x = k ? 100 : i, y = k ? i : 100;  // across the left edge, then the top edge
+					unsigned char const* p = (unsigned char const*)tex->GetPixelsAt(px + x, py + y);
+					float const cov = coverage(&ref, 0, ImVec2(x + 0.5f, y + 0.5f));
+					worst = ImMax(worst, fabsf(p[3] / 255.0f - cov));
+					if (p[3] > 0 && (p[0] != 255 || p[1] != 0 || p[2] != 0)) red = false;
+				}
+			CHECK(worst <= 1.0f / 255.0f + 1e-4f && red, "atlas pixels match the live geometry (worst alpha diff %.4f)", worst);
+		}
+		iam_lottie_atlas_stats st = iam_lottie_atlas_get_stats();
+		CHECK(st.pages == 1 && st.sizes == 1 && st.frames >= 1 && st.hits == 1, "stats: %d page, %d size, %d frames, %d hit", st.pages, st.sizes, st.frames, st.hits);
+		// A slightly different size is not rasterized before it has settled: the 200 px frames are drawn scaled
+		v0 = g_dl->VtxBuffer.Size;
+		iam_lottie_draw(g_dl, a, 0.0f, iam_v2(0, 0), iam_v2(210, 210));
+		st = iam_lottie_atlas_get_stats();
+		CHECK(g_dl->VtxBuffer.Size - v0 == 4 && st.scaled == 1 && st.sizes == 1, "new size drawn scaled from the nearest (%d scaled)", st.scaled);
+		// Under half the size: rasterized at once (next ImGui frame: this one's budget is spent)
+		ImGui::EndFrame(); ImGui::NewFrame(); g_dl = ImGui::GetForegroundDrawList();
+		v0 = g_dl->VtxBuffer.Size;
+		iam_lottie_draw(g_dl, a, 1.0f, iam_v2(0, 0), iam_v2(90, 90));
+		st = iam_lottie_atlas_get_stats();
+		CHECK(g_dl->VtxBuffer.Size - v0 == 4 && st.sizes == 2 && st.hits == 1, "a jump past 2x / 0.5x is rasterized at once (%d sizes, %d hits)", st.sizes, st.hits);
+		// Off, or a backend without texture updates: drawn live
+		ImGui::GetIO().BackendFlags &= ~ImGuiBackendFlags_RendererHasTextures;
+		v0 = g_dl->VtxBuffer.Size;
+		iam_lottie_draw(g_dl, a, 0.0f, iam_v2(0, 0));
+		ImGui::GetIO().BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+		bool const live_no_tex = g_dl->VtxBuffer.Size - v0 > 4;
+		iam_lottie_set_atlas(a, false);
+		v0 = g_dl->VtxBuffer.Size;
+		iam_lottie_draw(g_dl, a, 0.0f, iam_v2(0, 0));
+		CHECK(live_no_tex && g_dl->VtxBuffer.Size - v0 > 4 && iam_lottie_atlas_get_stats().sizes == 0, "off / no texture support: drawn live");
+		iam_lottie_free(a);
+		iam_lottie_atlas_clear();
+		CHECK(iam_lottie_atlas_get_stats().pages == 0, "clear releases the pages");
+	}
+
 	ImGui::EndFrame();
 	ImGui::DestroyContext();
 	printf("%s (%d failures)\n", g_fail ? "FAILED" : "PASSED", g_fail);

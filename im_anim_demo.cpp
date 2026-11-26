@@ -5187,6 +5187,13 @@ static void ShowLottieDemo()
 	iam_lottie_set_frame_snap(anim, snap);
 	ImGui::SameLine();
 	ImGui::TextDisabled("(repeats each frame of the file, replayed from the cache, instead of interpolating)");
+	static bool atlas = false;
+	ImGui::Checkbox("Atlas", &atlas);
+	iam_lottie_set_atlas(anim, atlas);
+	ImGui::SameLine();
+	iam_lottie_atlas_stats const st = iam_lottie_atlas_get_stats();
+	ImGui::TextDisabled("(frames rasterized once per size, drawn as one quad: %d page(s), %d size(s), %d frames; last frame %d exact, %d scaled, %d live, %.2f ms rasterizing)",
+		st.pages, st.sizes, st.frames, st.hits, st.scaled, st.live, st.bake_ms);
 
 	float const fs = ImGui::GetFontSize();
 	ImVec2 const p = ImGui::GetCursorScreenPos();

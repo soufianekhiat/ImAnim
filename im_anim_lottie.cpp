@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <chrono>
 
 // Optional GPU fill through ImPlatform's custom shaders (the D3D backends take the large
 // constant buffer it needs; anything else keeps the CPU fill)
@@ -238,6 +239,8 @@ enum {
 
 using namespace iam_lottie_detail;
 
+struct iam_lottie_atlas_entry;
+
 struct iam_lottie {
 	float w, h, fr, ip, op;
 	ImVector<float> floats;
@@ -268,6 +271,11 @@ struct iam_lottie {
 	mutable unsigned stamp;
 	mutable bool cache_enabled;
 	bool frame_snap;
+	// Atlas (iam_lottie_set_atlas): rasterized sizes, and the size requested last and since when
+	bool atlas_enabled;
+	mutable ImVector<iam_lottie_atlas_entry*> atlas;
+	mutable int atlas_req_w, atlas_req_h;
+	mutable double atlas_req_since;
 };
 
 namespace iam_lottie_detail {
@@ -833,10 +841,10 @@ static void eval(iam_lottie const* L, prop_t const& p, float t, ImVector<float>&
 	float const* B = L->floats.Data + b;
 	// One easing per dimension up to nease, the last one for the rest (paths: hundreds of floats, one curve)
 	int const ne = ImMin(K[k].nease, an);
-	float w[3];
-	for (int e = 0; e < ne; e++) w[e] = ease_bezier(K[k].ox[e], K[k].oy[e], K[k].ix[e], K[k].iy[e], u);
+	float ease_w[3];
+	for (int e = 0; e < ne; e++) ease_w[e] = ease_bezier(K[k].ox[e], K[k].oy[e], K[k].ix[e], K[k].iy[e], u);
 	for (int d = 0; d < an; d++) {
-		float const wd = w[ImMin(d, K[k].nease - 1)];
+		float const wd = ease_w[ImMin(d, K[k].nease - 1)];
 		out[d] = A[d] + (B[d] - A[d]) * wd;
 	}
 	if (K[k].spatial && an >= 2) {
@@ -2889,8 +2897,7 @@ struct ctx {
 		o.contours = (iam_lottie_contour const*)g.cs.Data;
 		o.contour_count = g.cs.Size;
 		o.fill_rule = g.rule >= 0 ? g.rule : sh.rule == 2 ? 1 : 0;
-		iam_lottie_paint p;
-		memset(&p, 0, sizeof(p));
+		iam_lottie_paint p = iam_lottie_paint();  // zeroed
 		p.color = col;
 		if (pt) {
 			p.type = pt->type;
@@ -3388,6 +3395,429 @@ struct ctx {
 } // namespace iam_lottie_detail
 
 // ----------------------------------------------------------------------------
+// Atlas: frames rasterized once per size into shared texture pages
+// ----------------------------------------------------------------------------
+
+namespace iam_lottie_detail {
+
+// Draws frame `frame` of `anim` with M (composition -> dl coordinates)
+static void render_frame(ImDrawList* dl, iam_lottie const* anim, float frame, mat const& M) {
+	static ctx C;  // its clip and scratch buffers are reused across draws
+	C.dl = dl;
+	C.L = anim;
+	C.nclips = C.overflow = C.depth = C.nfx = 0;
+	C.soft = 0.0f;
+	C.shadow = false;
+	C.offscreen = false;
+	C.skip_matte = -1;
+	C.gpu_fx_layer = -1;
+	C.collect = nullptr;
+	C.tol = 0.25f;
+	C.cur_comp = 0; C.cur_w = anim->w; C.cur_h = anim->h;
+	C.render_comp(0, frame, M, 1.0f, anim->w, anim->h);
+}
+
+#if IMGUI_VERSION_NUM >= 19200
+#define IAM_LOTTIE_ATLAS 1
+
+// Software rasterizer for Dear ImGui triangles: point sampling at pixel centres with the top-left fill
+// rule on 1/16 pixel fixed point, straight-alpha vertex colours interpolated then blended premultiplied:
+// what a GPU does with the same vertices (anti-aliasing comes from the fringe vertices' alpha).
+struct raster_target { float* px; int w, h; };  // premultiplied RGBA
+
+static void raster_triangle(raster_target const& T, int cx0, int cy0, int cx1, int cy1, ImDrawVert const* A, ImDrawVert const* B, ImDrawVert const* C) {
+	long long ax = (long long)ImFloor(A->pos.x * 16.0f + 0.5f), ay = (long long)ImFloor(A->pos.y * 16.0f + 0.5f);
+	long long bx = (long long)ImFloor(B->pos.x * 16.0f + 0.5f), by = (long long)ImFloor(B->pos.y * 16.0f + 0.5f);
+	long long qx = (long long)ImFloor(C->pos.x * 16.0f + 0.5f), qy = (long long)ImFloor(C->pos.y * 16.0f + 0.5f);
+	long long area = (bx - ax) * (qy - ay) - (by - ay) * (qx - ax);
+	if (area == 0) return;
+	if (area < 0) { ImSwap(B, C); ImSwap(bx, qx); ImSwap(by, qy); area = -area; }
+	int x0 = (int)(ImMin(ax, ImMin(bx, qx)) >> 4), x1 = (int)((ImMax(ax, ImMax(bx, qx)) + 15) >> 4);
+	int y0 = (int)(ImMin(ay, ImMin(by, qy)) >> 4), y1 = (int)((ImMax(ay, ImMax(by, qy)) + 15) >> 4);
+	x0 = ImMax(x0, cx0); y0 = ImMax(y0, cy0); x1 = ImMin(x1, cx1); y1 = ImMin(y1, cy1);
+	if (x0 >= x1 || y0 >= y1) return;
+	// Edge p -> q: E(s) = (q - p) x (s - p), >= 0 inside. An edge shared by two triangles runs in opposite
+	// directions in each, and exactly one of them owns the samples on it.
+	struct edge { long long dx, dy, e; int bias; };
+	auto make = [&](long long px, long long py, long long ex, long long ey) {
+		edge E;
+		E.dx = ex - px; E.dy = ey - py;
+		long long const sx = (long long)x0 * 16 + 8, sy = (long long)y0 * 16 + 8;
+		E.e = E.dx * (sy - py) - E.dy * (sx - px);
+		E.bias = (E.dy > 0 || (E.dy == 0 && E.dx > 0)) ? 0 : -1;
+		return E;
+	};
+	edge const eA = make(bx, by, qx, qy), eB = make(qx, qy, ax, ay), eC = make(ax, ay, bx, by);  // weights of A, B, C
+	float c[3][4];
+	ImDrawVert const* V[3] = { A, B, C };
+	for (int i = 0; i < 3; i++) {
+		ImU32 const col = V[i]->col;
+		c[i][0] = ((col >> IM_COL32_R_SHIFT) & 0xFF) / 255.0f; c[i][1] = ((col >> IM_COL32_G_SHIFT) & 0xFF) / 255.0f;
+		c[i][2] = ((col >> IM_COL32_B_SHIFT) & 0xFF) / 255.0f; c[i][3] = ((col >> IM_COL32_A_SHIFT) & 0xFF) / 255.0f;
+	}
+	float const inv_area = 1.0f / (float)area;
+	long long rA = eA.e, rB = eB.e, rC = eC.e;
+	for (int y = y0; y < y1; y++, rA += eA.dx * 16, rB += eB.dx * 16, rC += eC.dx * 16) {
+		long long wA = rA, wB = rB, wC = rC;
+		float* p = T.px + ((size_t)y * T.w + x0) * 4;
+		for (int x = x0; x < x1; x++, wA -= eA.dy * 16, wB -= eB.dy * 16, wC -= eC.dy * 16, p += 4) {
+			if (wA + eA.bias < 0 || wB + eB.bias < 0 || wC + eC.bias < 0) continue;
+			float const la = (float)wA * inv_area, lb = (float)wB * inv_area, lc = 1.0f - la - lb;
+			float const a = c[0][3] * la + c[1][3] * lb + c[2][3] * lc;
+			if (a <= 0.0f) continue;
+			float const k = 1.0f - a;
+			p[0] = (c[0][0] * la + c[1][0] * lb + c[2][0] * lc) * a + p[0] * k;
+			p[1] = (c[0][1] * la + c[1][1] * lb + c[2][1] * lc) * a + p[1] * k;
+			p[2] = (c[0][2] * la + c[1][2] * lb + c[2][2] * lc) * a + p[2] * k;
+			p[3] = a + p[3] * k;
+		}
+	}
+}
+
+// Rasterizes dl (coordinates in pixels of T). False when dl holds anything but plain geometry on the font
+// atlas's white pixel (callbacks, other textures or texels): such a frame stays live.
+static bool raster_drawlist(ImDrawList const* dl, raster_target const& T) {
+	ImTextureRef const font = ImGui::GetIO().Fonts->TexRef;
+	ImVec2 const white = dl->_Data->TexUvWhitePixel;
+	for (int i = 0; i < dl->CmdBuffer.Size; i++) {
+		ImDrawCmd const& cmd = dl->CmdBuffer[i];
+		if (cmd.ElemCount == 0) continue;
+		if (cmd.UserCallback || cmd.TexRef._TexData != font._TexData || cmd.TexRef._TexID != font._TexID) return false;
+		int const cx0 = ImMax(0, (int)ImFloor(cmd.ClipRect.x + 0.5f)), cy0 = ImMax(0, (int)ImFloor(cmd.ClipRect.y + 0.5f));
+		int const cx1 = ImMin(T.w, (int)ImFloor(cmd.ClipRect.z + 0.5f)), cy1 = ImMin(T.h, (int)ImFloor(cmd.ClipRect.w + 0.5f));
+		ImDrawVert const* vb = dl->VtxBuffer.Data + cmd.VtxOffset;
+		ImDrawIdx const* ib = dl->IdxBuffer.Data + cmd.IdxOffset;
+		for (unsigned j = 0; j + 2 < cmd.ElemCount; j += 3) {
+			ImDrawVert const *A = vb + ib[j], *B = vb + ib[j + 1], *C = vb + ib[j + 2];
+			if (ImFabs(A->uv.x - white.x) + ImFabs(A->uv.y - white.y) + ImFabs(B->uv.x - white.x) + ImFabs(B->uv.y - white.y) +
+			    ImFabs(C->uv.x - white.x) + ImFabs(C->uv.y - white.y) > 1e-4f) return false;
+			raster_triangle(T, cx0, cy0, cx1, cy1, A, B, C);
+		}
+	}
+	return true;
+}
+
+static void queue_upload(ImTextureData* tex, int x, int y, int w, int h) {  // ImTextureDataQueueUpload (1.92.8+)
+	ImTextureRect const req = { (unsigned short)x, (unsigned short)y, (unsigned short)w, (unsigned short)h };
+	int const ux1 = ImMax(tex->UpdateRect.w == 0 ? 0 : tex->UpdateRect.x + tex->UpdateRect.w, x + w);
+	int const uy1 = ImMax(tex->UpdateRect.h == 0 ? 0 : tex->UpdateRect.y + tex->UpdateRect.h, y + h);
+	tex->UpdateRect.x = (unsigned short)ImMin((int)tex->UpdateRect.x, x); tex->UpdateRect.y = (unsigned short)ImMin((int)tex->UpdateRect.y, y);
+	tex->UpdateRect.w = (unsigned short)(ux1 - tex->UpdateRect.x); tex->UpdateRect.h = (unsigned short)(uy1 - tex->UpdateRect.y);
+	int const sx1 = ImMax(tex->UsedRect.x + tex->UsedRect.w, x + w), sy1 = ImMax(tex->UsedRect.y + tex->UsedRect.h, y + h);
+	tex->UsedRect.x = (unsigned short)ImMin((int)tex->UsedRect.x, x); tex->UsedRect.y = (unsigned short)ImMin((int)tex->UsedRect.y, y);
+	tex->UsedRect.w = (unsigned short)(sx1 - tex->UsedRect.x); tex->UsedRect.h = (unsigned short)(sy1 - tex->UsedRect.y);
+	if (tex->Status == ImTextureStatus_OK || tex->Status == ImTextureStatus_WantUpdates) {
+		tex->Status = ImTextureStatus_WantUpdates;
+		tex->Updates.push_back(req);
+	}
+}
+
+struct atlas_shelf { int y, h, x; };
+struct atlas_page {
+	ImTextureData* tex;
+	ImVector<atlas_shelf> shelves;
+	int next_y;
+	int last_used;  // ImGui frame
+};
+struct atlas_slot { short page; unsigned short x, y; };  // page -1: not rasterized
+}  // namespace iam_lottie_detail
+
+// One size of one animation: a slot per file frame
+struct iam_lottie_atlas_entry {
+	int w, h;                    // pixels
+	int last_used;               // ImGui frame
+	bool failed;                 // a frame could not be rasterized (texture or callback): stay live
+	iam_lottie_render_fn render_fn;
+	void* render_user;
+	ImVector<iam_lottie_detail::atlas_slot> slots;
+	int baked;
+};
+
+namespace iam_lottie_detail {
+
+static iam_lottie_atlas_config s_atlas_cfg;
+struct atlas_state {
+	ImVector<atlas_page> pages;
+	ImVector<ImTextureData*> dying;           // released pages waiting for the backend to destroy them
+	ImVector<iam_lottie*> users;              // animations with the atlas on
+	ImVector<float> scratch;                  // premultiplied RGBA of the frame being rasterized
+	ImDrawList* dl = nullptr;
+	int frame = -1;                           // ImGui frame of the counters below
+	double bake_ms = 0.0;
+	int baked_this_frame = 0;
+	iam_lottie_atlas_stats stats = {};
+};
+static atlas_state s_atlas;
+
+static double atlas_now_ms() {
+	return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static void atlas_release_page(atlas_page& pg) {
+	pg.tex->WantDestroyNextFrame = true;  // the backend destroys it; freed once it reports Destroyed
+	s_atlas.dying.push_back(pg.tex);
+	pg.tex = nullptr;
+}
+
+static void atlas_collect_dying() {
+	for (int i = s_atlas.dying.Size - 1; i >= 0; i--) {
+		ImTextureData* t = s_atlas.dying[i];
+		if (t->Status != ImTextureStatus_Destroyed) continue;
+		ImGui::UnregisterUserTexture(t);
+		t->DestroyPixels();
+		IM_DELETE(t);
+		s_atlas.dying.erase(s_atlas.dying.Data + i);
+	}
+}
+
+static void atlas_forget_page(int page) {  // slots on the page are no longer valid
+	for (int u = 0; u < s_atlas.users.Size; u++)
+		for (int e = 0; e < s_atlas.users[u]->atlas.Size; e++) {
+			iam_lottie_atlas_entry* E = s_atlas.users[u]->atlas[e];
+			for (int s = 0; s < E->slots.Size; s++)
+				if (E->slots[s].page == page) { E->slots[s].page = -1; E->baked--; }
+		}
+}
+
+static void atlas_drop_entries(iam_lottie* anim) {
+	for (int e = 0; e < anim->atlas.Size; e++) IM_DELETE(anim->atlas[e]);
+	anim->atlas.clear();
+}
+
+// Shelf packing; clears the least recently used page (not used this frame) when every page is full
+static bool atlas_alloc(int w, int h, atlas_slot* out) {
+	int const P = s_atlas_cfg.page_size, sh = (h + 7) & ~7;
+	if (w > P || sh > P) return false;
+	for (int pass = 0; pass < 2; pass++) {
+		for (int p = 0; p < s_atlas.pages.Size; p++) {
+			atlas_page& pg = s_atlas.pages[p];
+			if (!pg.tex) continue;
+			for (int s = 0; s < pg.shelves.Size; s++) {
+				atlas_shelf& S = pg.shelves[s];
+				if (S.h >= sh && S.h <= sh * 2 && S.x + w <= P) { *out = { (short)p, (unsigned short)S.x, (unsigned short)S.y }; S.x += w; pg.last_used = s_atlas.frame; return true; }
+			}
+			if (pg.next_y + sh <= P) {
+				atlas_shelf const S = { pg.next_y, sh, w };
+				pg.shelves.push_back(S);
+				pg.next_y += sh;
+				*out = { (short)p, 0, (unsigned short)S.y };
+				pg.last_used = s_atlas.frame;
+				return true;
+			}
+		}
+		if (pass == 1) break;
+		if (s_atlas.pages.Size < ImMax(1, s_atlas_cfg.max_pages)) {  // new page
+			atlas_page pg;
+			pg.tex = IM_NEW(ImTextureData)();
+			pg.tex->Create(ImTextureFormat_RGBA32, P, P);
+			ImGui::RegisterUserTexture(pg.tex);
+			pg.next_y = 0;
+			pg.last_used = s_atlas.frame;
+			s_atlas.pages.push_back(pg);
+			continue;
+		}
+		int lru = -1;  // reuse the least recently used page
+		for (int p = 0; p < s_atlas.pages.Size; p++)
+			if (s_atlas.pages[p].tex && s_atlas.pages[p].last_used != s_atlas.frame && (lru < 0 || s_atlas.pages[p].last_used < s_atlas.pages[lru].last_used)) lru = p;
+		if (lru < 0) return false;
+		atlas_page& pg = s_atlas.pages[lru];
+		atlas_forget_page(lru);
+		memset(pg.tex->Pixels, 0, (size_t)P * P * 4);
+		if (pg.tex->UsedRect.w > 0) queue_upload(pg.tex, pg.tex->UsedRect.x, pg.tex->UsedRect.y, pg.tex->UsedRect.w, pg.tex->UsedRect.h);
+		pg.shelves.clear();
+		pg.next_y = 0;
+		s_atlas.stats.evictions++;
+	}
+	return false;
+}
+
+// Rasterizes one frame into a new slot (1 transparent pixel around it against filtering bleed)
+static bool atlas_bake(iam_lottie const* anim, iam_lottie_atlas_entry* E, int f) {
+	if (!s_atlas.dl) s_atlas.dl = IM_NEW(ImDrawList)(nullptr);
+	ImDrawList* dl = s_atlas.dl;
+	dl->_SetDrawListSharedData(ImGui::GetDrawListSharedData());  // attached while baking only: the context asserts none is left at shutdown
+	dl->_ResetForNewFrame();
+	dl->Flags = ImDrawListFlags_AntiAliasedLines | ImDrawListFlags_AntiAliasedFill | ImDrawListFlags_AllowVtxOffset;  // no textured lines
+	dl->PushTexture(ImGui::GetIO().Fonts->TexRef);
+	dl->PushClipRect(ImVec2(0, 0), ImVec2((float)E->w, (float)E->h));
+	float const k = ImMin(E->w / anim->w, E->h / anim->h);
+	bool const gpu = s_gpu_enabled;
+	s_gpu_enabled = false;  // CPU geometry only
+	render_frame(dl, anim, anim->ip + (float)f, mat_make(k, 0, 0, k, (E->w - anim->w * k) * 0.5f, (E->h - anim->h * k) * 0.5f));
+	s_gpu_enabled = gpu;
+	s_atlas.scratch.resize(E->w * E->h * 4);
+	memset(s_atlas.scratch.Data, 0, sizeof(float) * (size_t)s_atlas.scratch.Size);
+	raster_target const T = { s_atlas.scratch.Data, E->w, E->h };
+	bool const ok = raster_drawlist(dl, T);
+	dl->_SetDrawListSharedData(nullptr);
+	if (!ok) return false;
+	atlas_slot slot;
+	if (!atlas_alloc(E->w + 2, E->h + 2, &slot)) return false;
+	ImTextureData* tex = s_atlas.pages[slot.page].tex;
+	for (int y = 0; y < E->h; y++) {  // straight alpha for ImDrawList's blending
+		unsigned char* d = (unsigned char*)tex->GetPixelsAt(slot.x + 1, slot.y + 1 + y);
+		float const* s = T.px + (size_t)y * E->w * 4;
+		for (int x = 0; x < E->w; x++, s += 4, d += 4) {
+			float const a = s[3];
+			float const inv = a > 0.0f ? 1.0f / a : 0.0f;
+			d[0] = (unsigned char)(ImSaturate(s[0] * inv) * 255.0f + 0.5f);
+			d[1] = (unsigned char)(ImSaturate(s[1] * inv) * 255.0f + 0.5f);
+			d[2] = (unsigned char)(ImSaturate(s[2] * inv) * 255.0f + 0.5f);
+			d[3] = (unsigned char)(ImSaturate(a) * 255.0f + 0.5f);
+		}
+	}
+	queue_upload(tex, slot.x, slot.y, E->w + 2, E->h + 2);
+	E->slots[f] = slot;
+	E->baked++;
+	return true;
+}
+
+static void atlas_new_frame() {
+	int const fc = ImGui::GetFrameCount();
+	if (s_atlas.frame == fc) return;
+	s_atlas.frame = fc;
+	s_atlas.bake_ms = 0.0;
+	s_atlas.baked_this_frame = 0;
+	s_atlas.stats.hits = s_atlas.stats.scaled = s_atlas.stats.live = 0;
+	s_atlas.stats.bake_ms = 0.0f;
+	atlas_collect_dying();
+}
+
+static void atlas_quad(ImDrawList* dl, iam_lottie_atlas_entry const* E, int f, ImVec2 p0, ImVec2 p1) {
+	atlas_slot const& s = E->slots[f];
+	atlas_page& pg = s_atlas.pages[s.page];
+	pg.last_used = s_atlas.frame;
+	float const inv = 1.0f / (float)s_atlas_cfg.page_size;
+	ImTextureRef ref;
+	ref._TexData = pg.tex;
+	dl->AddImage(ref, p0, p1, ImVec2((s.x + 1) * inv, (s.y + 1) * inv), ImVec2((s.x + 1 + E->w) * inv, (s.y + 1 + E->h) * inv));
+}
+
+// Draws from the atlas; false: draw live
+static bool atlas_draw(ImDrawList* dl, iam_lottie const* anim, float frame, ImVec2 pos, ImVec2 size, float k) {
+	if (!ImGui::GetCurrentContext() || (ImGui::GetIO().BackendFlags & ImGuiBackendFlags_RendererHasTextures) == 0) return false;
+	if (anim->w <= 0.0f || anim->h <= 0.0f || anim->fr <= 0.0f) return false;
+	atlas_new_frame();
+	float const fbs = ImMax(ImGui::GetIO().DisplayFramebufferScale.x, 1e-3f);
+	int const w = (int)ImFloor(anim->w * k * fbs + 0.5f), h = (int)ImFloor(anim->h * k * fbs + 0.5f);
+	int const frames = ImMax(1, (int)ImCeil(anim->op - anim->ip - 1e-3f));
+	int const P = s_atlas_cfg.page_size;
+	// Too small, too large for a page, or all frames would take more than half the pages: live
+	if (w < 1 || h < 1 || w + 2 > P || h + 2 > P || (double)(w + 2) * ((h + 9) & ~7) * frames > 0.5 * P * P * ImMax(1, s_atlas_cfg.max_pages)) {
+		s_atlas.stats.live++;
+		return false;
+	}
+	int const f = ImClamp((int)ImFloor(frame - anim->ip + 1e-3f), 0, frames - 1);
+	// Pixel-aligned quad over the composition box
+	ImVec2 const o((pos.x + (size.x - anim->w * k) * 0.5f) * fbs, (pos.y + (size.y - anim->h * k) * 0.5f) * fbs);
+	ImVec2 const p0(ImFloor(o.x + 0.5f) / fbs, ImFloor(o.y + 0.5f) / fbs);
+	ImVec2 const p1(p0.x + w / fbs, p0.y + h / fbs);
+
+	iam_lottie_atlas_entry* exact = nullptr;
+	iam_lottie_atlas_entry* nearest = nullptr;  // nearest size with this frame rasterized
+	float nearest_d = FLT_MAX;
+	for (int i = anim->atlas.Size - 1; i >= 0; i--) {
+		iam_lottie_atlas_entry* E = anim->atlas[i];
+		if (E->render_fn != s_render_fn || E->render_user != s_render_user || E->slots.Size != frames) {  // renderer hook changed
+			IM_DELETE(E);
+			anim->atlas.erase(anim->atlas.Data + i);
+			continue;
+		}
+		if (E->w == w && E->h == h) { exact = E; continue; }
+		float const d = ImFabs(logf((float)E->w / (float)w));
+		if (E->slots[f].page >= 0 && d < nearest_d) { nearest = E; nearest_d = d; }
+	}
+	if (!exact) {
+		// A new size: rasterize it once it has been held, at once without another size or past 2x / 0.5x
+		if (anim->atlas_req_w != w || anim->atlas_req_h != h) { anim->atlas_req_w = w; anim->atlas_req_h = h; anim->atlas_req_since = ImGui::GetTime(); }
+		bool const jump = !nearest || nearest_d > 0.6931472f;  // ln 2
+		if (anim->atlas.Size == 0 || jump || ImGui::GetTime() - anim->atlas_req_since >= s_atlas_cfg.settle_seconds) {
+			while (anim->atlas.Size >= 2) {  // keep the two most recently used sizes
+				int old = 0;
+				for (int i = 1; i < anim->atlas.Size; i++) if (anim->atlas[i]->last_used < anim->atlas[old]->last_used) old = i;
+				if (anim->atlas[old] == nearest) nearest = nullptr;
+				IM_DELETE(anim->atlas[old]);
+				anim->atlas.erase(anim->atlas.Data + old);
+			}
+			exact = IM_NEW(iam_lottie_atlas_entry)();
+			exact->w = w; exact->h = h;
+			exact->failed = false;
+			exact->render_fn = s_render_fn; exact->render_user = s_render_user;
+			exact->baked = 0;
+			atlas_slot const none = { -1, 0, 0 };
+			exact->slots.resize(frames, none);
+			anim->atlas.push_back(exact);
+		}
+	}
+	if (exact) {
+		exact->last_used = s_atlas.frame;
+		// Rasterize under the frame budget: this frame first, then the following ones (at least one per ImGui frame)
+		double const t0 = atlas_now_ms();
+		for (int i = 0; i < frames && !exact->failed && exact->baked < frames; i++) {
+			int const g = (f + i) % frames;
+			if (exact->slots[g].page >= 0) continue;
+			if (s_atlas.baked_this_frame > 0 && s_atlas.bake_ms + (atlas_now_ms() - t0) >= s_atlas_cfg.bake_budget_ms) break;
+			if (!atlas_bake(anim, exact, g)) exact->failed = true;
+			s_atlas.baked_this_frame++;
+		}
+		s_atlas.bake_ms += atlas_now_ms() - t0;
+		s_atlas.stats.bake_ms = (float)s_atlas.bake_ms;
+		if (exact->failed) { s_atlas.stats.live++; return false; }
+		if (exact->slots[f].page >= 0) { atlas_quad(dl, exact, f, p0, p1); s_atlas.stats.hits++; return true; }
+	}
+	if (nearest && !nearest->failed) { nearest->last_used = s_atlas.frame; atlas_quad(dl, nearest, f, p0, p1); s_atlas.stats.scaled++; return true; }
+	s_atlas.stats.live++;
+	return false;
+}
+#else
+#define IAM_LOTTIE_ATLAS 0
+#endif
+
+}  // namespace iam_lottie_detail
+
+void iam_lottie_set_atlas(iam_lottie* anim, bool enabled) {
+	if (!anim) return;
+#if IAM_LOTTIE_ATLAS
+	using namespace iam_lottie_detail;
+	if (enabled && !anim->atlas_enabled) s_atlas.users.push_back(anim);
+	if (!enabled && anim->atlas_enabled) { s_atlas.users.find_erase(anim); atlas_drop_entries(anim); }
+	anim->atlas_enabled = enabled;
+#else
+	IM_UNUSED(enabled);
+#endif
+}
+
+void iam_lottie_atlas_clear() {
+#if IAM_LOTTIE_ATLAS
+	using namespace iam_lottie_detail;
+	for (int u = 0; u < s_atlas.users.Size; u++) atlas_drop_entries(s_atlas.users[u]);
+	for (int p = 0; p < s_atlas.pages.Size; p++) { if (s_atlas.pages[p].tex) atlas_release_page(s_atlas.pages[p]); s_atlas.pages[p].shelves.clear(); }
+	s_atlas.pages.clear();
+	if (ImGui::GetCurrentContext()) atlas_collect_dying();
+#endif
+}
+
+void iam_lottie_atlas_configure(iam_lottie_atlas_config const& config) {
+	iam_lottie_atlas_clear();
+	iam_lottie_detail::s_atlas_cfg = config;
+	iam_lottie_detail::s_atlas_cfg.page_size = ImClamp(config.page_size, 64, 8192);
+}
+
+iam_lottie_atlas_stats iam_lottie_atlas_get_stats() {
+	iam_lottie_atlas_stats st = {};
+#if IAM_LOTTIE_ATLAS
+	using namespace iam_lottie_detail;
+	st = s_atlas.stats;
+	for (int p = 0; p < s_atlas.pages.Size; p++) st.pages += s_atlas.pages[p].tex ? 1 : 0;
+	for (int u = 0; u < s_atlas.users.Size; u++) {
+		st.sizes += s_atlas.users[u]->atlas.Size;
+		for (int e = 0; e < s_atlas.users[u]->atlas.Size; e++) st.frames += s_atlas.users[u]->atlas[e]->baked;
+	}
+#endif
+	return st;
+}
+
+// ----------------------------------------------------------------------------
 // Public API
 // ----------------------------------------------------------------------------
 
@@ -3403,6 +3833,9 @@ iam_lottie* iam_lottie_load_from_memory(char const* json, size_t size) {
 	L->warn = 0;
 	L->cache_enabled = true;
 	L->frame_snap = false;
+	L->atlas_enabled = false;
+	L->atlas_req_w = L->atlas_req_h = 0;
+	L->atlas_req_since = 0.0;
 	memset(L->seen, 0xFF, sizeof(L->seen));  // no key matches NaN frames
 	L->w = (float)doc.num(root, "w", 0.0);
 	L->h = (float)doc.num(root, "h", 0.0);
@@ -3475,7 +3908,11 @@ iam_lottie* iam_lottie_load(char const* path) {
 	return iam_lottie_load_from_memory(buf.Data, (size_t)buf.Size);
 }
 
-void iam_lottie_free(iam_lottie* anim) { if (anim) IM_DELETE(anim); }
+void iam_lottie_free(iam_lottie* anim) {
+	if (!anim) return;
+	iam_lottie_set_atlas(anim, false);
+	IM_DELETE(anim);
+}
 
 float iam_lottie_duration(iam_lottie const* anim) { return anim ? (anim->op - anim->ip) / anim->fr : 0.0f; }
 float iam_lottie_frame_rate(iam_lottie const* anim) { return anim ? anim->fr : 0.0f; }
@@ -3501,6 +3938,9 @@ void iam_lottie_draw(ImDrawList* dl, iam_lottie const* anim, float time, iam_vec
 	float frame = ImClamp(anim->ip + time * anim->fr, anim->ip, anim->op - 1e-3f);
 	if (anim->frame_snap) frame = ImMax(ImFloor(frame + 1e-3f), anim->ip);  // epsilon: t = n / fr lands on frame n despite rounding
 	float const k = ImMin(size.x / anim->w, size.y / anim->h);
+#if IAM_LOTTIE_ATLAS
+	if (anim->atlas_enabled && iam_lottie_detail::atlas_draw(dl, anim, frame, pos, size, k)) return;
+#endif
 
 	// Replay cache
 	iam_lottie::draw_key key;
@@ -3532,20 +3972,8 @@ void iam_lottie_draw(ImDrawList* dl, iam_lottie const* anim, float time, iam_vec
 	int const cmd0 = dl->CmdBuffer.Size, vtx0 = dl->VtxBuffer.Size, idx0 = dl->IdxBuffer.Size;
 	unsigned const cur0 = dl->_VtxCurrentIdx, vofs0 = dl->_CmdHeader.VtxOffset;
 
-	static ctx C;  // its clip and scratch buffers are reused across draws
-	C.dl = dl;
-	C.L = anim;
-	C.nclips = C.overflow = C.depth = C.nfx = 0;
-	C.soft = 0.0f;
-	C.shadow = false;
-	C.offscreen = false;
-	C.skip_matte = -1;
-	C.gpu_fx_layer = -1;
-	C.collect = nullptr;
-	C.tol = 0.25f;
 	mat const M = mat_make(k, 0, 0, k, pos.x + (size.x - anim->w * k) * 0.5f, pos.y + (size.y - anim->h * k) * 0.5f);
-	C.cur_comp = 0; C.cur_w = anim->w; C.cur_h = anim->h;
-	C.render_comp(0, frame, M, 1.0f, anim->w, anim->h);
+	render_frame(dl, anim, frame, M);
 
 	if (!anim->cache_enabled) return;
 	if (!repeat && !anim->frame_snap) { anim->seen[anim->seen_next] = key; anim->seen_next = (anim->seen_next + 1) % iam_lottie::CACHE; return; }

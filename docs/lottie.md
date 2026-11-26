@@ -123,6 +123,39 @@ repeat a frame. `iam_lottie_set_frame_snap(anim, true)` draws only the file's ow
 frames, recorded the first time: a 30 fps animation on a 144 Hz display then evaluates
 one draw in five and replays the others, instead of interpolating between frames.
 
+### Atlas (sprite sheet)
+
+`iam_lottie_set_atlas(anim, true)` rasterizes each frame of the file once per size into
+shared RGBA texture pages, then draws it as one textured quad: icons and widgets that
+play continuously stop rebuilding geometry every frame (the 7 demo files drawn 4 times
+at 96 px: 414 us -> 4 us per frame). It needs Dear ImGui 1.92+ with a backend that sets
+`ImGuiBackendFlags_RendererHasTextures`; otherwise, and for sizes whose frames would not
+fit in half the pages, the animation is drawn live.
+
+```cpp
+iam_lottie_set_atlas(icon, true);
+iam_lottie_atlas_config cfg;
+cfg.page_size = 2048;          // pages of 2048 x 2048 RGBA (16 MB each)
+cfg.max_pages = 4;             // then the least recently used page is cleared and reused
+cfg.bake_budget_ms = 2.0f;     // rasterization time per ImGui frame
+cfg.settle_seconds = 0.3f;     // a new size waits this long before it is rasterized
+iam_lottie_atlas_configure(cfg);
+```
+
+- Frames are the file's own (time rounded down to 1 / frame rate), like frame snap.
+- Rasterization replays the player's own triangles in software (sampled at pixel
+  centres, as the GPU would), so the image matches live drawing at that size. The quad
+  is snapped to the pixel grid and shows what lies inside the composition box.
+- A new size (a resized window, a zoom) is rasterized once it has been held for
+  `settle_seconds`, or at once when it is more than twice or under half the size shown.
+  Meanwhile the nearest size already rasterized is drawn scaled; frames not rasterized
+  yet are drawn live. Each animation keeps its two most recently used sizes.
+- Frames with something the rasterizer cannot reproduce (a renderer hook drawing
+  with its own textures or callbacks) stay live.
+- `iam_lottie_atlas_get_stats()` reports pages, sizes, frames and the last frame's
+  exact / scaled / live draws and rasterization time. `iam_lottie_atlas_clear()` drops
+  everything; the pages are destroyed by the backend.
+
 ## Limits
 
 Reported by `iam_lottie_warnings()` and skipped: expressions, effects other than
