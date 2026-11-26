@@ -127,6 +127,29 @@ int main() {
 		CHECK(ok, "colour tracks match iam_get_blended_color in every space");
 	}
 
+	// ---------------- Destroyed instances are removed: the others keep their own state ----------------
+	{
+		iam_instance insts[10];
+		for (int i = 0; i < 10; i++) { insts[i] = iam_play(LIN, ImHashStr("compact") + (ImGuiID)i); insts[i].seek(0.05f * i); }
+		for (int i = 0; i < 10; i += 2) insts[i].destroy();
+		frames(3);  // compaction moves the instances that remain
+		bool ok = true;
+		for (int i = 0; i < 10; i++) {
+			iam_instance const inst(ImHashStr("compact") + (ImGuiID)i);
+			if ((i % 2 == 0) == inst.valid()) ok = false;
+			if (i % 2 && !near(value(inst), 0.05f * i + 3 * io.DeltaTime, 1e-3f)) ok = false;
+		}
+		// Replaying a destroyed id gives a fresh instance
+		iam_instance const again = iam_play(LIN, ImHashStr("compact"));
+		frames(1);
+		CHECK(ok && again.valid() && near(value(again), io.DeltaTime, 1e-3f), "destroyed instances are removed, the others keep their time and values");
+		// A state machine switching for many frames reuses its layer instances instead of piling up destroyed ones
+		ImGuiID const M = ImHashStr("compact_m");
+		for (int f = 0; f < 400; f++) { ImGui::NewFrame(); iam_update_begin_frame(); iam_state_play(M, (f / 5) % 2 ? LIN : LOOP, 0.0f); iam_clip_update(io.DeltaTime); ImGui::Render(); }
+		float v = -1.0f;
+		CHECK(iam_state_get_float(M, 1, &v) && v >= 0.0f && v <= 1.0f, "state machine still reads after 80 switches (%.3f)", v);
+	}
+
 	ImGui::DestroyContext();
 	printf("%s (%d failures)\n", g_fail ? "FAILED" : "ALL PASSED", g_fail);
 	return g_fail ? 1 : 0;

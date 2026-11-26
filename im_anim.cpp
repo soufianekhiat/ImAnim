@@ -3490,10 +3490,31 @@ static struct iam_clip_system {
 	iam_pool_map				clip_map;		// clip_id -> index+1
 	iam_pool_map				inst_map;		// inst_id -> index+1
 	unsigned					frame_counter;
+	int							dead;			// destroyed instances still in `instances` (inst_id 0)
 	bool						initialized;
 
-	iam_clip_system() : frame_counter(0), initialized(false) {}
+	iam_clip_system() : frame_counter(0), dead(0), initialized(false) {}
 } g_clip_sys;
+
+// ImVector does not run destructors: the last instance is destroyed explicitly when it is removed
+static void remove_instance_at(int i) {
+	ImVector<iam_instance_data>& v = g_clip_sys.instances;
+	int const last = v.Size - 1;
+	if (i != last) {
+		v[i] = v[last];
+		if (v[i].inst_id) g_clip_sys.inst_map.SetInt(v[i].inst_id, i + 1);
+	}
+	v[last].~iam_instance_data();
+	v.Size--;
+}
+
+// Removes destroyed instances (outside of any loop over the instances: callbacks may destroy some)
+static void compact_instances() {
+	if (g_clip_sys.dead == 0) return;
+	for (int i = g_clip_sys.instances.Size - 1; i >= 0; i--)
+		if (g_clip_sys.instances[i].inst_id == 0) remove_instance_at(i);
+	g_clip_sys.dead = 0;
+}
 
 static iam_clip_data* find_clip(ImGuiID clip_id) {
 	int idx = g_clip_sys.clip_map.GetInt(clip_id, 0);
@@ -4947,8 +4968,9 @@ void iam_instance::destroy() {
 	inst->values_vec2.clear();
 	inst->values_vec4.clear();
 	inst->values_int.Clear();
-	// Remove from map
+	// Remove from map; the slot itself is removed by the next iam_clip_update
 	g_clip_sys.inst_map.SetInt(m_inst_id, 0);
+	g_clip_sys.dead++;
 	m_inst_id = 0;
 }
 
@@ -5303,8 +5325,11 @@ static void iam_clip_editor_free_states();  // Clip editor section
 void iam_clip_shutdown() {
 	using namespace iam_clip_detail;
 	iam_clip_editor_free_states();
+	for (int i = 0; i < g_clip_sys.clips.Size; i++) g_clip_sys.clips[i].~iam_clip_data();  // ImVector runs no destructors
+	for (int i = 0; i < g_clip_sys.instances.Size; i++) g_clip_sys.instances[i].~iam_instance_data();
 	g_clip_sys.clips.clear();
 	g_clip_sys.instances.clear();
+	g_clip_sys.dead = 0;
 	g_clip_sys.clip_map.Clear();
 	g_clip_sys.inst_map.Clear();
 	g_clip_sys.initialized = false;
@@ -5321,8 +5346,10 @@ void iam_clip_update(float dt) {
 	if (dt < 0.0f) dt = 0.0f;
 	if (dt > 1.0f) dt = 1.0f;
 
+	compact_instances();
 	for (int i = 0; i < g_clip_sys.instances.Size; ++i) {
 		iam_instance_data* inst = &g_clip_sys.instances[i];
+		if (inst->inst_id == 0) continue;  // destroyed by a callback during this loop
 		iam_clip_data* clip = find_clip(inst->clip_id);
 		if (!clip) continue;
 
@@ -5529,14 +5556,9 @@ void iam_clip_gc(unsigned int max_age_frames) {
 	for (int i = 0; i < g_clip_sys.instances.Size; ++i) {
 		iam_instance_data* inst = &g_clip_sys.instances[i];
 		if (g_clip_sys.frame_counter - inst->last_seen_frame > max_age_frames) {
-			g_clip_sys.inst_map.SetInt(inst->inst_id, 0);
-			// Swap with last and remove
-			g_clip_sys.instances[i] = g_clip_sys.instances[g_clip_sys.instances.Size - 1];
-			g_clip_sys.instances.pop_back();
-			// Update swapped instance's map entry
-			if (i < g_clip_sys.instances.Size) {
-				g_clip_sys.inst_map.SetInt(g_clip_sys.instances[i].inst_id, i + 1);
-			}
+			if (inst->inst_id) g_clip_sys.inst_map.SetInt(inst->inst_id, 0);
+			else g_clip_sys.dead--;
+			remove_instance_at(i);  // the last instance moves here
 			i--;
 		}
 	}
