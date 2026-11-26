@@ -1809,12 +1809,16 @@ namespace iam_spring_detail {
 		float const c = p.damping > 0.0f ? p.damping : 0.0f;
 		int const substeps = ImClamp((int)ImCeil(dt / (1.0f / 240.0f)), 1, 32);
 		float const h = dt / substeps;
-		for (int s_i = 0; s_i < substeps; s_i++)
-			for (int i = 0; i < n; i++) {
-				float a = (-k * (s->x[i] - target[i]) - c * s->v[i]) / m;
-				s->v[i] += a * h;
-				s->x[i] += s->v[i] * h;
+		for (int i = 0; i < n; i++) {  // locals: target may alias the state for the compiler
+			float x = s->x[i], v = s->v[i];
+			float const tg = target[i];
+			for (int s_i = 0; s_i < substeps; s_i++) {
+				float a = (-k * (x - tg) - c * v) / m;
+				v += a * h;
+				x += v * h;
 			}
+			s->x[i] = x; s->v[i] = v;
+		}
 		// Settle: close enough and slow enough -> snap to the target
 		float scale = 1e-3f;
 		for (int i = 0; i < n; i++) scale = ImMax(scale, ImFabs(target[i]) * 1e-4f);
