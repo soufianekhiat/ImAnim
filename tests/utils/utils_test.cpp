@@ -122,6 +122,34 @@ int main() {
 	CHECK(iam_text_to_paths(ImHashStr("none"), "", 40.0f) == 0 && iam_text_to_paths(ImHashStr("none"), "x", 0.0f) == 0, "empty text / zero size: no paths");
 	ImGui::End(); ImGui::Render();
 
+	// ---------------- Channel pool: growth, gc sweeps and key reuse ----------------
+	{
+		// A long-lived channel must keep its state while thousands of others come and go.
+		begin_frame(); iam_tween_float(777, 9, 100.0f, 10.0f, lin, iam_policy_crossfade, dt, 0.0f); end_frame();
+		bool values_ok = true, reset_ok = true;
+		for (int round = 0; round < 3; round++) {
+			ImGuiID const base = 100000u + (ImGuiID)round * 3000u;  // overlapping ranges reuse removed keys
+			for (int f = 0; f < 2; f++) {
+				begin_frame();
+				for (int i = 0; i < 6000; i++) {
+					float v = iam_tween_float(base + (ImGuiID)i, 9, 10.0f, 1.0f, lin, iam_policy_crossfade, dt, 0.0f);
+					if (f == 1 && !(v > 0.0f && v < 10.0f)) values_ok = false;
+				}
+				iam_tween_float(777, 9, 100.0f, 10.0f, lin, iam_policy_crossfade, dt, 0.0f);
+				end_frame();
+			}
+			for (int f = 0; f < 3; f++) { begin_frame(); iam_tween_float(777, 9, 100.0f, 10.0f, lin, iam_policy_crossfade, dt, 0.0f); end_frame(); }
+			iam_gc(1);  // drops every channel of this round, keeps 777
+			begin_frame();
+			if (iam_tween_float(base, 9, 0.0f, 1.0f, lin, iam_policy_crossfade, dt, 0.0f) != 0.0f) reset_ok = false;  // removed: lazy init again
+			end_frame();
+		}
+		begin_frame(); float kept = iam_tween_float(777, 9, 100.0f, 10.0f, lin, iam_policy_crossfade, dt, 0.0f); end_frame();
+		CHECK(values_ok, "6000 channels per round animate independently");
+		CHECK(reset_ok, "gc'd channels start over");
+		CHECK(kept > 0.0f && kept < 100.0f, "long-lived channel survives growth and sweeps (%.4f)", kept);
+	}
+
 	ImGui::DestroyContext();
 	printf("%s (%d failures)\n", g_fail ? "FAILED" : "ALL PASSED", g_fail);
 	return g_fail ? 1 : 0;
