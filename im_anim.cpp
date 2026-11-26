@@ -6969,8 +6969,9 @@ struct path_data {
 	// Arc-length LUT for constant-speed evaluation
 	ImVector<arc_lut_entry> arc_lut;
 	bool has_arc_lut;
+	bool ready;  // end() was called: visible to lookups
 
-	path_data() : start_point(0, 0), total_length(0), closed(false), has_arc_lut(false) {}
+	path_data() : start_point(0, 0), total_length(0), closed(false), has_arc_lut(false), ready(false) {}
 
 	void compute_lengths() {
 		total_length = 0;
@@ -7133,7 +7134,6 @@ struct path_data {
 
 // Global path storage
 static iam_pool<path_data> g_paths;
-static ImGuiStorage g_path_map;
 
 // Currently building path
 static path_data* g_building_path = nullptr;
@@ -7142,9 +7142,8 @@ static ImVec2 g_current_point;
 static ImVector<ImVec2> g_catmull_points;  // For collecting catmull-rom points
 
 static path_data* get_path(ImGuiID path_id) {
-	int idx = g_path_map.GetInt(path_id, -1);
-	if (idx < 0) return nullptr;
-	return g_paths.GetByIndex(idx);
+	path_data* p = g_paths.GetByKey(path_id);
+	return p && p->ready ? p : nullptr;
 }
 
 } // namespace iam_path_detail
@@ -7180,10 +7179,7 @@ iam_path iam_path::begin(ImGuiID path_id, iam_vec2 start_in) {
 	using namespace iam_path_detail;
 
 	// Clean up existing path if re-defining
-	int existing_idx = g_path_map.GetInt(path_id, -1);
-	if (existing_idx >= 0) {
-		g_paths.Remove(path_id, g_paths.GetByIndex(existing_idx));
-	}
+	if (path_data* existing = g_paths.GetByKey(path_id)) g_paths.Remove(path_id, existing);
 
 	// Create new path
 	g_building_path = g_paths.GetOrAddByKey(path_id);
@@ -7312,8 +7308,7 @@ void iam_path::end() {
 	// Compute segment lengths
 	g_building_path->compute_lengths();
 
-	// Register in map
-	g_path_map.SetInt(g_building_path_id, g_paths.GetIndex(g_building_path));
+	g_building_path->ready = true;
 
 	g_building_path = nullptr;
 	g_building_path_id = 0;
