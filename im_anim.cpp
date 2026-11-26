@@ -3212,6 +3212,11 @@ struct keyframe {
 	iam_variation_vec4	var_vec4;
 	iam_variation_color	var_color;
 
+	// Colour keys: the value converted to a blend space, and the value it was converted from, so
+	// every instance and frame reuses one conversion (refreshed when the value or the space changes)
+	mutable float	conv[4], conv_from[4];
+	mutable int		conv_space;
+
 	keyframe() : uid(++g_keyframe_uid), channel(0), time(0), type(0), ease_type(iam_ease_linear), color_space(iam_col_oklab), has_bezier(false), is_spring(false), has_variation(false) {
 		bezier[0] = bezier[1] = bezier[2] = bezier[3] = 0;
 		spring = { 1.0f, 120.0f, 20.0f, 0.0f };
@@ -3222,6 +3227,17 @@ struct keyframe {
 		memset((void*)&var_vec2, 0, sizeof(var_vec2));
 		memset((void*)&var_vec4, 0, sizeof(var_vec4));
 		memset((void*)&var_color, 0, sizeof(var_color));
+		conv_space = -1;
+	}
+
+	ImVec4 get_color_in(int space) const {
+		if (conv_space != space || memcmp(conv_from, value, sizeof(value)) != 0) {
+			ImVec4 const c = iam_detail::color::to_space(get_color(), space);
+			conv[0] = c.x; conv[1] = c.y; conv[2] = c.z; conv[3] = c.w;
+			memcpy(conv_from, value, sizeof(value));
+			conv_space = space;
+		}
+		return ImVec4(conv[0], conv[1], conv[2], conv[3]);
 	}
 
 	void set_float(float f) { value[0] = f; }
@@ -3972,16 +3988,21 @@ static void eval_iam_track(iam_track const& trk, float t, iam_instance_data* ins
 			break;
 		}
 		case iam_chan_color: {
-			ImVec4 a = k0->get_color(), b = k1->get_color();
-			// Apply variation if present
-			if (k0->has_variation) {
-				a = apply_var_color(a, k0->var_color, loop_index, &inst->var_rng_state);
+			ImVec4 v;
+			if (!k0->has_variation && !k1->has_variation) {
+				v = iam_detail::color::lerp_in_space(k0->get_color_in(trk.color_space), k1->get_color_in(trk.color_space), w, trk.color_space);
+			} else {
+				ImVec4 a = k0->get_color(), b = k1->get_color();
+				// Apply variation if present
+				if (k0->has_variation) {
+					a = apply_var_color(a, k0->var_color, loop_index, &inst->var_rng_state);
+				}
+				if (k1->has_variation) {
+					b = apply_var_color(b, k1->var_color, loop_index, &inst->var_rng_state);
+				}
+				// Blend in the specified color space
+				v = iam_detail::color::lerp_color(a, b, w, trk.color_space);
 			}
-			if (k1->has_variation) {
-				b = apply_var_color(b, k1->var_color, loop_index, &inst->var_rng_state);
-			}
-			// Blend in the specified color space
-			ImVec4 v = iam_detail::color::lerp_color(a, b, w, trk.color_space);
 			bool found = false;
 			for (int i = 0; i < inst->values_color.Size; ++i) {
 				if (inst->values_color[i].ch == trk.channel) {

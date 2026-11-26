@@ -104,6 +104,29 @@ int main() {
 	CHECK(near(iam_clip_label_time(LAB, ImHashStr("second")), 1.25f, 1e-4f), "label restored by load");
 	remove("clip_control_test.iamclip");
 
+	// Colour tracks blend like iam_get_blended_color in every space (two sets of key colours)
+	{
+		bool ok = true;
+		for (int pass = 0; pass < 2; pass++)
+			for (int sp = iam_col_srgb; sp <= iam_col_oklch; sp++) {
+				ImGuiID const clip = ImHashStr("colors") + (ImGuiID)sp;
+				ImVec4 const a = pass ? ImVec4(0.2f, 0.9f, 0.1f, 1.0f) : ImVec4(1, 0, 0, 1), b = pass ? ImVec4(0.9f, 0.3f, 0.8f, 0.5f) : ImVec4(0, 0, 1, 1);
+				iam_clip::begin(clip).key_color(2, 0.0f, IAM_VEC4_FROM_IM(a), sp).key_color(2, 1.0f, IAM_VEC4_FROM_IM(b), sp).end();
+				iam_instance inst = iam_play(clip, clip);
+				for (int step = 0; step < 4; step++) {
+					frames(7);
+					iam_vec4 got; inst.get_color(2, &got, sp);
+					ImVec4 const g = IAM_VEC4_TO_IM(got), e = IAM_VEC4_TO_IM(iam_get_blended_color(IAM_VEC4_FROM_IM(a), IAM_VEC4_FROM_IM(b), inst.time(), sp));
+					if (!(near(g.x, e.x, 1e-5f) && near(g.y, e.y, 1e-5f) && near(g.z, e.z, 1e-5f) && near(g.w, e.w, 1e-5f))) {
+						ok = false;
+						printf("     space %d pass %d t %.3f: got %.4f %.4f %.4f %.4f, expected %.4f %.4f %.4f %.4f\n", sp, pass, inst.time(), g.x, g.y, g.z, g.w, e.x, e.y, e.z, e.w);
+					}
+				}
+				inst.destroy();
+			}
+		CHECK(ok, "colour tracks match iam_get_blended_color in every space");
+	}
+
 	ImGui::DestroyContext();
 	printf("%s (%d failures)\n", g_fail ? "FAILED" : "ALL PASSED", g_fail);
 	return g_fail ? 1 : 0;
