@@ -12075,3 +12075,127 @@ bool iam_get_blended_vec4(ImGuiID instance_id, ImGuiID channel, iam_vec4* out) {
 	*out = IAM_VEC4_FROM_IM(v);
 	return true;
 }
+
+// ============================================================
+// CONTEXTS
+// ============================================================
+// The state of the current context lives in the globals above, so calls cost the same with or without contexts. Each
+// context keeps its set here while another one is current; making a context current swaps the globals' contents with
+// the saved sets. Not per context: the ease lookup tables (keyed by the easing's parameters), keyframe and marker id
+// counters, the clip editor's key clipboard, scratch buffers, and the Lottie renderer hook and its GPU programs.
+
+#define IAM_CONTEXT_STATE(X) \
+	X(custom_ease, iam_detail::g_custom_ease) \
+	X(curve_map, iam_detail::g_curve_map) \
+	X(preset_ease_params, iam_detail::g_preset_ease_params) \
+	X(global_time, iam_detail::g_global_time) \
+	X(reduced_motion, iam_detail::g_reduced_motion) \
+	X(reduced_procedural_scale, iam_detail::g_reduced_procedural_scale) \
+	X(procedural_depth, iam_detail::g_procedural_depth) \
+	X(float_chans, iam_detail::g_float) \
+	X(vec2_chans, iam_detail::g_vec2) \
+	X(vec4_chans, iam_detail::g_vec4) \
+	X(int_chans, iam_detail::g_int) \
+	X(color_chans, iam_detail::g_color) \
+	X(time_scale, iam_detail::g_time_scale) \
+	X(frame, iam_detail::g_frame) \
+	X(lazy_init_enabled, iam_detail::g_lazy_init_enabled) \
+	X(profiler, iam_detail::g_profiler) \
+	X(drag_states, iam_detail::g_drag_states) \
+	X(springs, iam_spring_detail::g_springs) \
+	X(presence, iam_presence_detail::g_states) \
+	X(trails, iam_trail_detail::g_trails) \
+	X(emitters, iam_particles_detail::g_emitters) \
+	X(scroll_triggers, iam_scroll_link_detail::g_trigger_state) \
+	X(inertia, iam_inertia_detail::g_states) \
+	X(track_velocity, iam_track_velocity_detail::g_states) \
+	X(machines, iam_state_detail::g_machines) \
+	X(clip_sys, iam_clip_detail::g_clip_sys) \
+	X(layer_state, g_layer_state) \
+	X(osc_map, iam_osc_detail::g_osc_map) \
+	X(shake_map, iam_shake_detail::g_shake_map) \
+	X(scroll_anims, iam_scroll_detail::g_scroll_anims) \
+	X(paths, iam_path_detail::g_paths) \
+	X(path_map, iam_path_detail::g_path_map) \
+	X(building_path, iam_path_detail::g_building_path) \
+	X(building_path_id, iam_path_detail::g_building_path_id) \
+	X(current_point, iam_path_detail::g_current_point) \
+	X(catmull_points, iam_path_detail::g_catmull_points) \
+	X(morph_states, iam_morph_detail::g_morph_states) \
+	X(noise_states, iam_noise_detail::g_noise_states) \
+	X(styles, iam_style_detail::g_styles) \
+	X(style_tweens, iam_style_detail::g_style_tweens) \
+	X(gradient_pool, iam_gradient_detail::g_gradient_pool) \
+	X(gradient_frame, iam_gradient_detail::g_gradient_frame) \
+	X(transform_pool, iam_transform_detail::g_transform_pool) \
+	X(transform_frame, iam_transform_detail::g_transform_frame) \
+	X(names, iam_names_detail::g_names) \
+	X(clip_editor_states, iam_clip_editor_detail::g_states)
+
+struct iam_context {
+#define IAM_CONTEXT_MEMBER(name, global) decltype(global) name{};
+	IAM_CONTEXT_STATE(IAM_CONTEXT_MEMBER)
+#undef IAM_CONTEXT_MEMBER
+	iam_context() { time_scale = 1.0f; lazy_init_enabled = true; }     // As the globals start.
+};
+
+namespace iam_context_detail {
+	static iam_context g_default;                   // The default context's set, while another context is current.
+	static iam_context* g_current = &g_default;
+
+	// The containers (ImVector, ImGuiStorage, ImPool) own heap buffers and point nowhere into themselves: their bytes
+	// move as they are, which also keeps pointers into their buffers (a path being built) valid.
+	template <typename T> static void swap_bytes(T& a, T& b) {
+		unsigned char tmp[sizeof(T)];
+		memcpy(tmp, (void*)&a, sizeof(T));
+		memcpy((void*)&a, (void*)&b, sizeof(T));
+		memcpy((void*)&b, tmp, sizeof(T));
+	}
+
+	static void swap_with_globals(iam_context& c) {
+#define IAM_CONTEXT_SWAP(name, global) swap_bytes(global, c.name);
+		IAM_CONTEXT_STATE(IAM_CONTEXT_SWAP)
+#undef IAM_CONTEXT_SWAP
+	}
+
+	// Frees what the current context's globals own through raw pointers (the containers free their own buffers).
+	static void release_current() {
+		iam_clip_shutdown();                        // Clips, instances and the clip editor's states.
+		for (int i = 0; i < iam_detail::g_curve_map.Data.Size; i++)
+			if (iam_detail::ease_curve* c = (iam_detail::ease_curve*)iam_detail::g_curve_map.Data[i].val_p) IM_DELETE(c);
+		iam_detail::g_curve_map.Clear();
+		for (int i = 0; i < iam_detail::g_drag_states.Data.Size; i++)
+			if (iam_detail::drag_state* d = (iam_detail::drag_state*)iam_detail::g_drag_states.Data[i].val_p) IM_DELETE(d);
+		iam_detail::g_drag_states.Clear();
+		for (int i = 0; i < iam_names_detail::g_names.Data.Size; i++)
+			IM_FREE(iam_names_detail::g_names.Data[i].val_p);
+		iam_names_detail::g_names.Clear();
+	}
+}
+
+iam_context* iam_create_context() {
+	return IM_NEW(iam_context)();
+}
+
+void iam_destroy_context(iam_context* ctx) {
+	using namespace iam_context_detail;
+	if (ctx == nullptr || ctx == &g_default) return;
+	iam_context* const previous = g_current;
+	iam_set_current_context(ctx);
+	release_current();
+	iam_set_current_context(previous == ctx ? nullptr : previous);
+	IM_DELETE(ctx);                                 // Its containers, swapped back in, free their buffers.
+}
+
+void iam_set_current_context(iam_context* ctx) {
+	using namespace iam_context_detail;
+	if (ctx == nullptr) ctx = &g_default;
+	if (ctx == g_current) return;
+	swap_with_globals(*g_current);                  // The current context's state into its set...
+	swap_with_globals(*ctx);                        // ...and the new one's out of its set.
+	g_current = ctx;
+}
+
+iam_context* iam_get_current_context() {
+	return iam_context_detail::g_current;
+}
