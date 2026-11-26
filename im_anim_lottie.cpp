@@ -2304,6 +2304,86 @@ static void stroke_polyline(ImVector<ImVec2>& segs, ImVec2 const* in, int n_in, 
 	if (!closed && cap == 2) { add_circle(segs, q[0], hw, tol); add_circle(segs, q[m - 1], hw, tol); }
 }
 
+// Opaque stroke of a polyline with sharp turns, from Dear ImGui primitives: the smooth runs between
+// sharp vertices as thick polylines, and at each sharp vertex the join piece stroke_polyline adds
+// (circle, miter quad or bevel triangle; the segments' butt ends leave the bevel wedge open). The
+// pieces overlap, which only an opaque colour hides. Returns false (draws nothing) for fewer than 2
+// distinct points.
+static bool stroke_runs_opaque(ImDrawList* dl, ImVec2 const* in, int n_in, bool closed, float hw, int cap, int join, float miter, ImU32 col) {
+	static ImVector<ImVec2> q, run;
+	q.resize(0);
+	for (int i = 0; i < n_in; i++)
+		if (q.Size == 0 || ImFabs(in[i].x - q.back().x) > 1e-4f || ImFabs(in[i].y - q.back().y) > 1e-4f) q.push_back(in[i]);
+	if (closed && q.Size > 1 && ImFabs(q[0].x - q.back().x) <= 1e-4f && ImFabs(q[0].y - q.back().y) <= 1e-4f) q.pop_back();
+	int const m = q.Size;
+	if (m < 2) return false;
+	if (m == 2) closed = false;
+	auto sharp = [&](int i) {  // same threshold as smooth_polyline: a turn of more than 60 degrees
+		if (!closed && (i == 0 || i == m - 1)) return false;
+		ImVec2 const a = q[(i - 1 + m) % m], b = q[i], c = q[(i + 1) % m];
+		ImVec2 const d0(b.x - a.x, b.y - a.y), d1(c.x - b.x, c.y - b.y);
+		float const l = ImSqrt((d0.x * d0.x + d0.y * d0.y) * (d1.x * d1.x + d1.y * d1.y));
+		return l > 0.0f && (d0.x * d1.x + d0.y * d1.y) < 0.5f * l;
+	};
+	if (!closed && cap == 3) {
+		// Square caps: extend both ends by half the width
+		for (int e = 0; e < 2; e++) {
+			ImVec2& p = q[e == 0 ? 0 : m - 1];
+			ImVec2 const r = q[e == 0 ? 1 : m - 2];
+			float const dx = p.x - r.x, dy = p.y - r.y, l = ImSqrt(dx * dx + dy * dy);
+			if (l > 0.0f) { p.x += dx / l * hw; p.y += dy / l * hw; }
+		}
+	}
+	// Runs start at a sharp vertex (closed) or at the first point (open)
+	int start = 0;
+	if (closed) { while (start < m && !sharp(start)) start++; if (start == m) start = 0; }
+	int const count = closed ? m + 1 : m;  // a closed contour comes back to its start
+	run.resize(0);
+	for (int k = 0; k < count; k++) {
+		int const i = (start + k) % m;
+		run.push_back(q[i]);
+		bool const last = k == count - 1;
+		if ((sharp(i) && run.Size > 1) || last) {
+			if (run.Size > 1) {
+#if IMGUI_VERSION_NUM < 19276  // AddPolyline(): 'thickness' and 'flags' were swapped in Dear ImGui 1.92.8
+				dl->AddPolyline(run.Data, run.Size, col, ImDrawFlags_None, hw * 2.0f);
+#else
+				dl->AddPolyline(run.Data, run.Size, col, hw * 2.0f, ImDrawFlags_None);
+#endif
+			}
+			run.resize(0);
+			run.push_back(q[i]);
+		}
+	}
+	for (int i = 0; i < m; i++) {
+		if (!sharp(i)) continue;
+		ImVec2 const v = q[i], a = q[(i - 1 + m) % m], c = q[(i + 1) % m];
+		if (join == 2) { dl->AddCircleFilled(v, hw, col); continue; }
+		float const l0 = ImSqrt((v.x - a.x) * (v.x - a.x) + (v.y - a.y) * (v.y - a.y)), l1 = ImSqrt((c.x - v.x) * (c.x - v.x) + (c.y - v.y) * (c.y - v.y));
+		ImVec2 const d0((v.x - a.x) / l0, (v.y - a.y) / l0), d1((c.x - v.x) / l1, (c.y - v.y) / l1);
+		float const s = (d0.x * d1.y - d0.y * d1.x) > 0.0f ? -1.0f : 1.0f;  // outer side
+		ImVec2 const n0(-d0.y * s, d0.x * s), n1(-d1.y * s, d1.x * s);
+		ImVec2 const P0(v.x + n0.x * hw, v.y + n0.y * hw), P1(v.x + n1.x * hw, v.y + n1.y * hw);
+		ImVec2 piece[4] = { v, P0, P1, P1 };
+		int np = 3;
+		if (join == 1) {
+			float mx = n0.x + n1.x, my = n0.y + n1.y;
+			float const ml = ImSqrt(mx * mx + my * my);
+			if (ml > 1e-6f) {
+				mx /= ml; my /= ml;
+				float const cosh = mx * n0.x + my * n0.y;
+				if (cosh > 1e-4f && 1.0f / cosh <= miter) { piece[2] = ImVec2(v.x + mx * hw / cosh, v.y + my * hw / cosh); piece[3] = P1; np = 4; }
+			}
+		}
+		float area = 0.0f;
+		for (int k = 0; k < np; k++) { ImVec2 const p0 = piece[k], p1 = piece[(k + 1) % np]; area += p0.x * p1.y - p1.x * p0.y; }
+		if (area < 0.0f) for (int k = 0, j = np - 1; k < j; k++, j--) ImSwap(piece[k], piece[j]);  // ImGui's AA wants clockwise
+		dl->AddConvexPolyFilled(piece, np, col);
+	}
+	if (!closed && cap == 2) { dl->AddCircleFilled(q[0], hw, col); dl->AddCircleFilled(q[m - 1], hw, col); }
+	return true;
+}
+
 // Splits a polyline into dashes; calls stroke for each piece
 static void dash_polyline(ImVector<ImVec2>& segs, ImVector<ImVec2> const& p, bool closed, float const* pattern, int count, float offset,
                           float hw, int cap, int join, float miter, float tol) {
@@ -2846,13 +2926,14 @@ struct ctx {
 		if (np % 2 == 1 && np < 8) { for (int i = 0; i < np; i++) pattern[np + i] = pattern[i]; np *= 2; }  // odd patterns repeat twice
 		if (fast && np == 0 && (col >> IM_COL32_A_SHIFT) == 0xFF && hw >= 0.5f) {
 			// Opaque and undashed: each contour with no sharp turn is Dear ImGui's thick polyline (shared
-			// joints, no overlap); the others take the exact outline (opaque, so overlapping them is invisible)
+			// joints, no overlap); the others are runs and join pieces (opaque, so overlaps are invisible)
 			for (int c = 0; c < g.cs.Size; c++) {
 				flatten_contour(g, g.cs[c], poly, tol);
 				ImVec2* const pts = poly.Data;
 				int const n = poly.Size;
 				if (n < 2 || !smooth_polyline(pts, n, g.cs[c].closed)) {
-					stroke_polyline(segs, pts, n, g.cs[c].closed, hw, sh.cap, sh.join, sh.miter, tol);
+					if (!stroke_runs_opaque(dl, pts, n, g.cs[c].closed, hw, sh.cap, sh.join, sh.miter, col))
+						stroke_polyline(segs, pts, n, g.cs[c].closed, hw, sh.cap, sh.join, sh.miter, tol);  // a dot
 					continue;
 				}
 				bool const closed = g.cs[c].closed && n > 2;
