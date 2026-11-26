@@ -1537,9 +1537,9 @@ static ImVec4 iam_tween_color_impl(ImGuiID id, ImGuiID channel_id, ImVec4 target
 static ImVec2 iam_tween_vec2_per_axis_impl(ImGuiID id, ImGuiID channel_id, ImVec2 target, float dur, iam_ease_per_axis const& ez, int policy, float dt) {
 	// Use separate float tweens for each axis with their own easing
 	static ImGuiID const seed_ch_x = ImHashStr("_pa_x");
-	ImGuiID ch_x = ImHashData(&channel_id, sizeof(channel_id), seed_ch_x);
+	ImGuiID ch_x = iam_detail::make_key(channel_id, seed_ch_x);
 	static ImGuiID const seed_ch_y = ImHashStr("_pa_y");
-	ImGuiID ch_y = ImHashData(&channel_id, sizeof(channel_id), seed_ch_y);
+	ImGuiID ch_y = iam_detail::make_key(channel_id, seed_ch_y);
 
 	float x = iam_tween_float(id, ch_x, target.x, dur, ez.x, policy, dt);
 	float y = iam_tween_float(id, ch_y, target.y, dur, ez.y, policy, dt);
@@ -1550,13 +1550,13 @@ static ImVec2 iam_tween_vec2_per_axis_impl(ImGuiID id, ImGuiID channel_id, ImVec
 static ImVec4 iam_tween_vec4_per_axis_impl(ImGuiID id, ImGuiID channel_id, ImVec4 target, float dur, iam_ease_per_axis const& ez, int policy, float dt) {
 	// Use separate float tweens for each axis with their own easing
 	static ImGuiID const seed_ch_x = ImHashStr("_pa_x");
-	ImGuiID ch_x = ImHashData(&channel_id, sizeof(channel_id), seed_ch_x);
+	ImGuiID ch_x = iam_detail::make_key(channel_id, seed_ch_x);
 	static ImGuiID const seed_ch_y = ImHashStr("_pa_y");
-	ImGuiID ch_y = ImHashData(&channel_id, sizeof(channel_id), seed_ch_y);
+	ImGuiID ch_y = iam_detail::make_key(channel_id, seed_ch_y);
 	static ImGuiID const seed_ch_z = ImHashStr("_pa_z");
-	ImGuiID ch_z = ImHashData(&channel_id, sizeof(channel_id), seed_ch_z);
+	ImGuiID ch_z = iam_detail::make_key(channel_id, seed_ch_z);
 	static ImGuiID const seed_ch_w = ImHashStr("_pa_w");
-	ImGuiID ch_w = ImHashData(&channel_id, sizeof(channel_id), seed_ch_w);
+	ImGuiID ch_w = iam_detail::make_key(channel_id, seed_ch_w);
 
 	float x = iam_tween_float(id, ch_x, target.x, dur, ez.x, policy, dt);
 	float y = iam_tween_float(id, ch_y, target.y, dur, ez.y, policy, dt);
@@ -1573,13 +1573,13 @@ static ImVec4 iam_tween_color_per_axis_impl(ImGuiID id, ImGuiID channel_id, ImVe
 
 	// Use separate float tweens for each channel with their own easing
 	static ImGuiID const seed_ch_r = ImHashStr("_pa_r");
-	ImGuiID ch_r = ImHashData(&channel_id, sizeof(channel_id), seed_ch_r);
+	ImGuiID ch_r = iam_detail::make_key(channel_id, seed_ch_r);
 	static ImGuiID const seed_ch_g = ImHashStr("_pa_g");
-	ImGuiID ch_g = ImHashData(&channel_id, sizeof(channel_id), seed_ch_g);
+	ImGuiID ch_g = iam_detail::make_key(channel_id, seed_ch_g);
 	static ImGuiID const seed_ch_b = ImHashStr("_pa_b");
-	ImGuiID ch_b = ImHashData(&channel_id, sizeof(channel_id), seed_ch_b);
+	ImGuiID ch_b = iam_detail::make_key(channel_id, seed_ch_b);
 	static ImGuiID const seed_ch_a = ImHashStr("_pa_a");
-	ImGuiID ch_a = ImHashData(&channel_id, sizeof(channel_id), seed_ch_a);
+	ImGuiID ch_a = iam_detail::make_key(channel_id, seed_ch_a);
 
 	// Get current values in working space for interpolation
 	dt *= iam_detail::g_time_scale;
@@ -2667,7 +2667,7 @@ namespace iam_track_velocity_detail {
 	static iam_pool<track_state> g_states;
 
 	static void update(ImGuiID id, float const* value, int n, float dt, float smoothing, float* out) {
-		ImGuiID k = ImHashData(&n, sizeof(n), id);
+		ImGuiID k = iam_detail::make_key(id, (ImGuiID)n);
 		track_state* s = g_states.GetByKey(k);
 		if (!s) {
 			s = g_states.GetOrAddByKey(k);
