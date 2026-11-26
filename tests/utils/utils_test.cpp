@@ -122,6 +122,30 @@ int main() {
 	CHECK(iam_text_to_paths(ImHashStr("none"), "", 40.0f) == 0 && iam_text_to_paths(ImHashStr("none"), "x", 0.0f) == 0, "empty text / zero size: no paths");
 	ImGui::End(); ImGui::Render();
 
+	// ---------------- Color tweens match iam_get_blended_color, after retarget and rebase ----------------
+	{
+		ImVec4 const red(1, 0, 0, 1), blue(0, 0, 1, 1), green(0, 1, 0, 0.5f);
+		bool ok[5] = { true, true, true, true, true };
+		for (int sp = iam_col_srgb; sp <= iam_col_oklch; sp++) {
+			ImGuiID const id = 5000 + (ImGuiID)sp;
+			ImVec4 from = red, to = blue;
+			for (int f = 0; f < 40; f++) {
+				begin_frame();
+				if (f == 12) { from = IAM_VEC4_TO_IM(iam_tween_color(id, 1, IAM_VEC4_FROM_IM(to), 1.0f, lin, iam_policy_crossfade, sp, dt, IAM_VEC4_FROM_IM(red))); to = green; }  // retarget: restarts from here
+				if (f == 25) {  // rebase: same target change through the other entry point
+					from = IAM_VEC4_TO_IM(iam_tween_color(id, 1, IAM_VEC4_FROM_IM(to), 1.0f, lin, iam_policy_crossfade, sp, dt, IAM_VEC4_FROM_IM(red)));
+					to = blue;
+					iam_rebase_color(id, 1, IAM_VEC4_FROM_IM(to), dt);
+				}
+				ImVec4 const v = IAM_VEC4_TO_IM(iam_tween_color(id, 1, IAM_VEC4_FROM_IM(to), 1.0f, lin, iam_policy_crossfade, sp, dt, IAM_VEC4_FROM_IM(red)));
+				ImVec4 const e = IAM_VEC4_TO_IM(iam_get_blended_color(IAM_VEC4_FROM_IM(from), IAM_VEC4_FROM_IM(to), iam_tween_progress(id, 1), sp));
+				if (f > 0 && !(near(v.x, e.x, 1e-5f) && near(v.y, e.y, 1e-5f) && near(v.z, e.z, 1e-5f) && near(v.w, e.w, 1e-5f))) ok[sp] = false;
+				end_frame();
+			}
+		}
+		CHECK(ok[0] && ok[1] && ok[2] && ok[3] && ok[4], "color tweens follow iam_get_blended_color in every space (%d%d%d%d%d)", ok[0], ok[1], ok[2], ok[3], ok[4]);
+	}
+
 	// ---------------- Channel pool: growth, gc sweeps and key reuse ----------------
 	{
 		// A long-lived channel must keep its state while thousands of others come and go.

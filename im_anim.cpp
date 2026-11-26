@@ -740,25 +740,20 @@ static ImVec4 from_space(ImVec4 c, int space) {
 static float lerp1(float a, float b, float t) { return a + (b - a) * t; }
 static ImVec4 lerp4(ImVec4 a, ImVec4 b, float t) { return ImVec4(lerp1(a.x,b.x,t), lerp1(a.y,b.y,t), lerp1(a.z,b.z,t), lerp1(a.w,b.w,t)); }
 
-static ImVec4 lerp_color(ImVec4 a_srgb, ImVec4 b_srgb, float t, int space) {
+// Blend of two colours already converted with to_space(), returned in sRGB
+static ImVec4 lerp_in_space(ImVec4 A, ImVec4 B, float t, int space) {
 	switch (space) {
-		case iam_col_srgb_linear: {
-			ImVec4 A = srgb_to_linear(a_srgb), B = srgb_to_linear(b_srgb);
+		case iam_col_srgb_linear:
 			return linear_to_srgb(lerp4(A,B,t));
-		}
 		case iam_col_hsv: {
-			ImVec4 A = srgb_to_hsv(a_srgb), B = srgb_to_hsv(b_srgb);
 			float dh = ImFmod(B.x - A.x + 1.5f, 1.f) - 0.5f;
 			ImVec4 H = ImVec4(A.x + dh * t, lerp1(A.y,B.y,t), lerp1(A.z,B.z,t), lerp1(A.w,B.w,t));
 			if (H.x < 0.f) H.x += 1.f; else if (H.x > 1.f) H.x -= 1.f;
 			return hsv_to_srgb(H);
 		}
-		case iam_col_oklab: {
-			ImVec4 A = srgb_to_oklab(a_srgb), B = srgb_to_oklab(b_srgb);
+		case iam_col_oklab:
 			return oklab_to_srgb(lerp4(A,B,t));
-		}
 		case iam_col_oklch: {
-			ImVec4 A = srgb_to_oklch(a_srgb), B = srgb_to_oklch(b_srgb);
 			// L,C interpolate linearly; H uses shortest arc
 			float dh = ImFmod(B.z - A.z + 1.5f, 1.f) - 0.5f;
 			ImVec4 LCH = ImVec4(lerp1(A.x,B.x,t), lerp1(A.y,B.y,t), A.z + dh * t, lerp1(A.w,B.w,t));
@@ -766,8 +761,12 @@ static ImVec4 lerp_color(ImVec4 a_srgb, ImVec4 b_srgb, float t, int space) {
 			return oklch_to_srgb(LCH);
 		}
 		default:
-			return lerp4(a_srgb, b_srgb, t);
+			return lerp4(A, B, t);
 	}
+}
+
+static ImVec4 lerp_color(ImVec4 a_srgb, ImVec4 b_srgb, float t, int space) {
+	return lerp_in_space(to_space(a_srgb, space), to_space(b_srgb, space), t, space);
 }
 
 } // namespace color
@@ -918,6 +917,10 @@ struct color_chan {
 	unsigned last_seen_frame;
 	unsigned sleeping;
 	ImVec4	base;  // relative policies: the value the delta / factor applies to
+	// start / target converted to `space`, and what they were converted from: every frame of a
+	// blend reuses them instead of converting both ends again
+	ImVec4	conv_start, conv_target, conv_from_start, conv_from_target;
+	int		conv_space;
 
 	color_chan() {
 		current = ImVec4(1, 1, 1, 1);
@@ -932,6 +935,7 @@ struct color_chan {
 		space = iam_col_srgb_linear;
 		last_seen_frame = 0;
 		sleeping = 1;
+		conv_space = -1;
 	}
 
 	void set(ImVec4 trg, float d, iam_ease_desc const& e, int pol, int sp) {
@@ -961,11 +965,16 @@ struct color_chan {
 		progress();
 		if (t >= 1.f) { current = target; sleeping = 1; return current; }
 		float k = eval(ez, t);
-		current = color::lerp_color(start, target, k, space);
+		if (conv_space != space || !same(conv_from_start, start) || !same(conv_from_target, target)) {
+			conv_start = color::to_space(start, space); conv_target = color::to_space(target, space);
+			conv_from_start = start; conv_from_target = target; conv_space = space;
+		}
+		current = color::lerp_in_space(conv_start, conv_target, k, space);
 		return current;
 	}
 
 	void tick(float) { evaluate(); }
+	static bool same(ImVec4 a, ImVec4 b) { return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w; }
 };
 
 // Per-type pools
