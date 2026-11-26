@@ -113,6 +113,18 @@ int main() {
 		});
 		report({ "presence (toggling)", n, ms, 10.0 });
 	}
+	{   // Particle emitters: 8 emitters x ~500 live particles, colour fading in OKLAB, circles drawn
+		iam_particle_opts po;
+		po.rate = 1000.0f; po.lifetime = 0.5f; po.max_particles = 1000;
+		po.color_start = IM_COL32(255, 200, 80, 255); po.color_end = IM_COL32(80, 40, 255, 0);
+		double ms = measure(frames, [&](int) {
+			ImDrawList* dl = ImGui::GetForegroundDrawList();
+			for (int e = 0; e < 8; e++) iam_particles((ImGuiID)e + 70000, dl, iam_v2(100.0f + e * 120.0f, 400.0f), io.DeltaTime, po);
+		});
+		int live = 0;
+		for (int e = 0; e < 8; e++) live += iam_particles_count((ImGuiID)e + 70000);
+		report({ "particles (8 emitters, circles)", live, ms, 20.0 });
+	}
 	{   // Clip editor frame on a 20-track clip (UI cost)
 		ImGuiID clip = ImHashStr("bench_editor_clip");
 		iam_clip c = iam_clip::begin(clip);

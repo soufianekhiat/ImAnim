@@ -2260,9 +2260,9 @@ namespace iam_particles_detail {
 		e->parts.push_back(p);
 	}
 
-	static ImU32 lerp_col(ImU32 a, ImU32 b, float t) {
-		ImVec4 ca = ImGui::ColorConvertU32ToFloat4(a), cb = ImGui::ColorConvertU32ToFloat4(b);
-		ImVec4 c = iam_detail::color::lerp_color(ca, cb, t, iam_col_oklab);
+	// a, b: the end colours already in OKLAB (converted once per emitter and frame)
+	static ImU32 lerp_col(ImVec4 a, ImVec4 b, float t) {
+		ImVec4 c = iam_detail::color::lerp_in_space(a, b, t, iam_col_oklab);
 		return ImGui::ColorConvertFloat4ToU32(c);
 	}
 
@@ -2323,22 +2323,27 @@ void iam_particles(ImGuiID id, ImDrawList* dl, iam_vec2 emitter_pos, float dt, i
 		// Integrate and age
 		ImVec2 const g = IAM_VEC2_TO_IM(o.gravity);
 		float const drag = expf(-ImMax(o.drag, 0.0f) * h);
-		for (int i = e->parts.Size - 1; i >= 0; i--) {
-			particle& p = e->parts[i];
+		int alive = 0;  // compacted in place, order kept
+		for (int i = 0; i < e->parts.Size; i++) {
+			particle p = e->parts[i];
 			p.age += h;
-			if (p.age >= p.life) { e->parts.erase(e->parts.Data + i); continue; }
+			if (p.age >= p.life) continue;
 			p.vel = ImVec2((p.vel.x + g.x * h) * drag, (p.vel.y + g.y * h) * drag);
 			p.pos = ImVec2(p.pos.x + p.vel.x * h, p.pos.y + p.vel.y * h);
+			e->parts[alive++] = p;
 		}
+		e->parts.resize(alive);
 	}
 
 	if (!dl) return;
+	ImVec4 const lab_start = iam_detail::color::to_space(ImGui::ColorConvertU32ToFloat4(o.color_start), iam_col_oklab);
+	ImVec4 const lab_end = iam_detail::color::to_space(ImGui::ColorConvertU32ToFloat4(o.color_end), iam_col_oklab);
 	for (int i = 0; i < e->parts.Size; i++) {
 		particle const& p = e->parts[i];
 		float t = p.age / p.life;
 		float size = (o.size_start + (o.size_end - o.size_start) * t) * p.size_k;
 		if (size <= 0.0f) continue;
-		ImU32 col = lerp_col(o.color_start, o.color_end, t);
+		ImU32 col = lerp_col(lab_start, lab_end, t);
 		if ((col & IM_COL32_A_MASK) == 0) continue;
 		switch (o.shape) {
 			case iam_particle_square: dl->AddRectFilled(ImVec2(p.pos.x - size, p.pos.y - size), ImVec2(p.pos.x + size, p.pos.y + size), col); break;
