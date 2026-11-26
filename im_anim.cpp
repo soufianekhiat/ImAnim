@@ -2974,6 +2974,18 @@ void iam_text_paths_draw(ImDrawList* dl, ImGuiID base_id, int count, float progr
 	}
 }
 
+// Next UTF-8 code point; ASCII bytes skip the general decoder
+static inline int utf8_next(unsigned int* c, char const* p) {
+	if ((unsigned char)*p < 0x80) { *c = (unsigned char)*p; return *p ? 1 : 0; }
+	return ImTextCharFromUtf8(c, p, nullptr);
+}
+
+// murmur3 32-bit finalizer
+static inline unsigned hash_mix32(unsigned h) {
+	h ^= h >> 16; h *= 0x85EBCA6Bu; h ^= h >> 13; h *= 0xC2B2AE35u; h ^= h >> 16;
+	return h;
+}
+
 // ----------------------------------------------------
 // Text scramble
 // ----------------------------------------------------
@@ -2984,16 +2996,15 @@ int iam_text_scramble(char* out, int out_size, char const* text, float progress,
 	char const* charset = (opts.charset && opts.charset[0]) ? opts.charset : "#";
 	int const charset_len = (int)strlen(charset);
 	int count = 0;  // codepoints
-	for (char const* c = text; *c; ) { unsigned int cp; c += ImTextCharFromUtf8(&cp, c, nullptr); count++; }
+	for (char const* c = text; *c; ) { unsigned int cp; c += utf8_next(&cp, c); count++; }
 	unsigned const tick = (unsigned)(iam_detail::g_global_time * (opts.change_rate > 0.0f ? opts.change_rate : 0.0f));
 	int len = 0, i = 0;
 	for (char const* c = text; *c && len < out_size - 1; i++) {
 		unsigned int cp;
-		int bytes = ImTextCharFromUtf8(&cp, c, nullptr);
+		int bytes = utf8_next(&cp, c);
 		float threshold;
 		if (opts.random_order) {
-			unsigned h = (unsigned)i * 0x9E3779B9u ^ (opts.seed + 0x7F4A7C15u);  // murmur3 finalizer: uniform for sequential i
-			h ^= h >> 16; h *= 0x85EBCA6Bu; h ^= h >> 13; h *= 0xC2B2AE35u; h ^= h >> 16;
+			unsigned h = hash_mix32((unsigned)i * 0x9E3779B9u ^ (opts.seed + 0x7F4A7C15u));  // uniform for sequential i
 			threshold = (float)(h & 0xFFFFFF) / (float)0x1000000;
 		} else {
 			threshold = (float)i / (float)(count > 0 ? count : 1);
@@ -3004,8 +3015,8 @@ int iam_text_scramble(char* out, int out_size, char const* text, float progress,
 			memcpy(out + len, c, bytes);
 			len += bytes;
 		} else {
-			unsigned key[3] = { (unsigned)i, tick, opts.seed };
-			out[len++] = charset[ImHashData(key, sizeof(key), 0) % (unsigned)charset_len];
+			unsigned h = hash_mix32((unsigned)i * 0x9E3779B9u ^ hash_mix32(tick * 0x85EBCA6Bu ^ opts.seed));
+			out[len++] = charset[h % (unsigned)charset_len];
 		}
 		c += bytes;
 	}
@@ -7787,12 +7798,6 @@ static void iam_make_glyph_quad_impl(ImVec2* quad, ImVec2 pos, float angle_rad, 
 	// Top-left
 	quad[3].x = pos.x - fwd_x * half_w + base_offset_x - perp_x * glyph_height;
 	quad[3].y = pos.y - fwd_y * half_w + base_offset_y - perp_y * glyph_height;
-}
-
-// Next UTF-8 code point; ASCII bytes skip the general decoder
-static inline int utf8_next(unsigned int* c, char const* p) {
-	if ((unsigned char)*p < 0x80) { *c = (unsigned char)*p; return *p ? 1 : 0; }
-	return ImTextCharFromUtf8(c, p, nullptr);
 }
 
 // ----------------------------------------------------
