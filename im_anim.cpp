@@ -9029,6 +9029,9 @@ struct gradient_chan {
 	int color_space;
 	unsigned last_seen_frame;
 	unsigned sleeping;
+	// While blending: start and target sampled at current's stops and converted to color_space, so a
+	// frame only blends them (current keeps the stops of iam_gradient_lerp(start, target))
+	ImVector<ImVec4> conv_start, conv_target;
 
 	gradient_chan() {
 		dur = 1e-6f; t = 1.0f; start_time = 0;
@@ -9050,7 +9053,16 @@ struct gradient_chan {
 		policy = pol;
 		color_space = cs;
 		sleeping = 0;
-		if (iam_detail::g_reduced_motion) { current = target; t = 1.0f; sleeping = 1; }  // reduced motion: land immediately
+		if (iam_detail::g_reduced_motion) { current = target; t = 1.0f; sleeping = 1; return; }  // reduced motion: land immediately
+		current = iam_gradient_lerp(start, target, 0.0f, color_space);
+		int const n = current.positions.Size;
+		conv_start.resize(n);
+		conv_target.resize(n);
+		for (int i = 0; i < n; i++) {
+			float const p = current.positions[i];
+			conv_start[i] = iam_detail::color::to_space(IAM_VEC4_TO_IM(start.sample(p, color_space)), color_space);
+			conv_target[i] = iam_detail::color::to_space(IAM_VEC4_TO_IM(target.sample(p, color_space)), color_space);
+		}
 	}
 
 	float progress() {
@@ -9065,7 +9077,8 @@ struct gradient_chan {
 		progress();
 		if (t >= 1.0f) { current = target; sleeping = 1; return current; }
 		float k = iam_detail::eval(ez, t);
-		current = iam_gradient_lerp(start, target, k, color_space);
+		for (int i = 0; i < current.colors.Size; i++)
+			current.colors[i] = iam_detail::color::lerp_in_space(conv_start[i], conv_target[i], k, color_space);
 		return current;
 	}
 
