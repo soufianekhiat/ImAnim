@@ -297,7 +297,16 @@ struct ease_lut_pool {
 	int					sample_count;
 	ease_lut_pool() { sample_count = 129; }
 
-	static ImGuiID hash_desc(iam_ease_desc const& d) { return ImHashData(&d, sizeof(d)); }
+	// Multiply-xor mix of the descriptor's 5 words (bit patterns, like a byte hash)
+	static ImGuiID hash_desc(iam_ease_desc const& d) {
+		unsigned w[5];
+		IM_STATIC_ASSERT(sizeof(d) == sizeof(w));
+		memcpy(w, &d, sizeof(w));
+		ImU64 h = w[0];
+		for (int i = 1; i < 5; i++) h = (h ^ w[i]) * 0x9E3779B97F4A7C15ull;
+		h ^= h >> 29; h *= 0xBF58476D1CE4E5B9ull; h ^= h >> 32;
+		return (ImGuiID)h;
+	}
 
 	static float bounce_out(float t) {
 		if (t < 1.0f / BOUNCE_D1) return BOUNCE_N1 * t * t;
@@ -424,7 +433,8 @@ struct ease_lut_pool {
 	float eval_lut(iam_ease_desc const& d, float t) {
 		if (t < 0.f) t = 0.f; else if (t > 1.f) t = 1.f;
 		ease_lut* lut = pool.GetOrAddByKey(hash_desc(d));
-		if (lut->samples.Size != sample_count) { lut->desc = d; build_lut(*lut); }  // new, or iam_set_ease_lut_samples changed the count
+		// New, iam_set_ease_lut_samples changed the count, or another descriptor with the same hash
+		if (lut->samples.Size != sample_count || memcmp(&lut->desc, &d, sizeof(d)) != 0) { lut->desc = d; build_lut(*lut); }
 		int const n = lut->samples.Size;
 		float fi = t * (float)(n - 1);
 		int i0 = (int)fi;
