@@ -1308,7 +1308,7 @@ struct fill_edge { float x0, y0, x1, y1; int dir, set; };
 struct slab_edge { float xa, xb; int dir, id, set; };
 struct open_span { int L, R; float y0; };
 struct span { float l, r; };
-struct pvert { ImVec2 p; float cov; };
+struct pvert { ImVec2 p; float cov, t; };  // t: linear gradient parameter (affine in p, so it interpolates exactly)
 
 static inline float edge_x_at(fill_edge const& e, float y) { return e.x0 + (e.x1 - e.x0) * ((y - e.y0) / (e.y1 - e.y0)); }
 
@@ -1391,7 +1391,7 @@ struct paint_eval {
 	}
 };
 
-// Clip a convex polygon to f(p) >= 0 for an affine f (Sutherland-Hodgman, one plane)
+// Clip a convex polygon to f(v) >= 0 for an affine f (Sutherland-Hodgman, one plane)
 template <typename F>
 static void clip_poly(ImVector<pvert> const& in, ImVector<pvert>& out, F f) {
 	out.resize(0);
@@ -1399,11 +1399,11 @@ static void clip_poly(ImVector<pvert> const& in, ImVector<pvert>& out, F f) {
 	for (int i = 0; i < n; ++i) {
 		pvert const& A = in[i];
 		pvert const& B = in[(i + 1) % n];
-		float const fa = f(A.p), fb = f(B.p);
+		float const fa = f(A), fb = f(B);
 		if (fa >= 0.0f) out.push_back(A);
 		if ((fa >= 0.0f) != (fb >= 0.0f)) {
-			float const t = fa / (fa - fb);
-			pvert v = { ImVec2(A.p.x + (B.p.x - A.p.x) * t, A.p.y + (B.p.y - A.p.y) * t), A.cov + (B.cov - A.cov) * t };
+			float const k = fa / (fa - fb);
+			pvert v = { ImVec2(A.p.x + (B.p.x - A.p.x) * k, A.p.y + (B.p.y - A.p.y) * k), A.cov + (B.cov - A.cov) * k, A.t + (B.t - A.t) * k };
 			out.push_back(v);
 		}
 	}
@@ -1420,14 +1420,16 @@ struct fill_writer {
 
 	void flush() { if (reserved) dl->PrimUnreserve(reserved / 4 * 6, reserved); reserved = 0; }
 
-	// Convex polygon with per-vertex coverage, coloured by the gradient (t clamped into [lo, hi])
+	// Convex polygon with per-vertex coverage, coloured by the gradient (t clamped into [lo, hi]);
+	// linear gradients carry t in the vertices, radial ones evaluate it at each vertex
 	void paint_poly(ImVector<pvert> const& poly, float lo, float hi) {
 		if (poly.Size < 3) return;
 		flush();
 		dl->PrimReserve((poly.Size - 2) * 3, poly.Size);
 		ImDrawIdx const base = (ImDrawIdx)dl->_VtxCurrentIdx;
+		bool const linear = paint->p->type == 1;
 		for (int i = 0; i < poly.Size; ++i) {
-			float t = paint->T(poly[i].p);
+			float t = linear ? poly[i].t : paint->T(poly[i].p);
 			if (lo > -FLT_MAX && hi < FLT_MAX) t = ImClamp(t, lo + (hi - lo) * 1e-4f, hi - (hi - lo) * 1e-4f);
 			dl->PrimWriteVtx(poly[i].p, uv, paint->color_u32(t, poly[i].cov));
 		}
@@ -1436,13 +1438,13 @@ struct fill_writer {
 
 	void paint_quad(ImVec2 a, ImVec2 b, ImVec2 c, ImVec2 d, float ka, float kb, float kc, float kd) {
 		quad.resize(0);
-		pvert const v[4] = { { a, ka }, { b, kb }, { c, kc }, { d, kd } };
+		pvert const v[4] = { { a, ka, 0.0f }, { b, kb, 0.0f }, { c, kc, 0.0f }, { d, kd, 0.0f } };
 		for (int i = 0; i < 4; i++) quad.push_back(v[i]);
 		paint_eval const* pe = paint;
 		if (paint->p->type == 1) {
 			// Linear: exact, sliced at every stop so the GPU interpolation matches the gradient
 			float tmin = FLT_MAX, tmax = -FLT_MAX;
-			for (int i = 0; i < 4; ++i) { float const t = pe->T(quad[i].p); tmin = ImMin(tmin, t); tmax = ImMax(tmax, t); }
+			for (int i = 0; i < 4; ++i) { float const t = quad[i].t = pe->T(quad[i].p); tmin = ImMin(tmin, t); tmax = ImMax(tmax, t); }
 			float cuts[MAX_STOPS + 2];
 			int nc = 0;
 			for (int i = 0; i < pe->p->n; i++) { float const o = pe->p->off[i]; if (o > tmin && o < tmax) cuts[nc++] = o; }
@@ -1450,8 +1452,8 @@ struct fill_writer {
 			for (int ci = 0; ci <= nc; ++ci) {
 				float const hi = ci < nc ? cuts[ci] : FLT_MAX;
 				if (hi <= lo) continue;
-				clip_poly(quad, pa, [&](ImVec2 p) { return pe->T(p) - lo; });
-				clip_poly(pa, pb, [&](ImVec2 p) { return hi - pe->T(p); });
+				clip_poly(quad, pa, [&](pvert const& v) { return v.t - lo; });
+				clip_poly(pa, pb, [&](pvert const& v) { return hi - v.t; });
 				paint_poly(pb, lo, hi);
 				lo = hi;
 			}
@@ -1463,12 +1465,12 @@ struct fill_writer {
 		float x0 = FLT_MAX, y0 = FLT_MAX, x1 = -FLT_MAX, y1 = -FLT_MAX;
 		for (int i = 0; i < 4; ++i) { x0 = ImMin(x0, quad[i].p.x); y0 = ImMin(y0, quad[i].p.y); x1 = ImMax(x1, quad[i].p.x); y1 = ImMax(y1, quad[i].p.y); }
 		for (float gy = ImFloor(y0 / cell) * cell; gy < y1; gy += cell) {
-			clip_poly(quad, pa, [&](ImVec2 p) { return p.y - gy; });
-			clip_poly(pa, row, [&](ImVec2 p) { return gy + cell - p.y; });
+			clip_poly(quad, pa, [&](pvert const& v) { return v.p.y - gy; });
+			clip_poly(pa, row, [&](pvert const& v) { return gy + cell - v.p.y; });
 			if (row.Size < 3) continue;
 			for (float gx = ImFloor(x0 / cell) * cell; gx < x1; gx += cell) {
-				clip_poly(row, pa, [&](ImVec2 p) { return p.x - gx; });
-				clip_poly(pa, pb, [&](ImVec2 p) { return gx + cell - p.x; });
+				clip_poly(row, pa, [&](pvert const& v) { return v.p.x - gx; });
+				clip_poly(pa, pb, [&](pvert const& v) { return gx + cell - v.p.x; });
 				paint_poly(pb, -FLT_MAX, FLT_MAX);
 			}
 		}
