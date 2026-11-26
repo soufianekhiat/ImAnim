@@ -7789,6 +7789,12 @@ static void iam_make_glyph_quad_impl(ImVec2* quad, ImVec2 pos, float angle_rad, 
 	quad[3].y = pos.y - fwd_y * half_w + base_offset_y - perp_y * glyph_height;
 }
 
+// Next UTF-8 code point; ASCII bytes skip the general decoder
+static inline int utf8_next(unsigned int* c, char const* p) {
+	if ((unsigned char)*p < 0x80) { *c = (unsigned char)*p; return *p ? 1 : 0; }
+	return ImTextCharFromUtf8(c, p, nullptr);
+}
+
 // ----------------------------------------------------
 // Text along motion paths
 // ----------------------------------------------------
@@ -7803,7 +7809,7 @@ float iam_text_path_width(char const* text, iam_text_path_opts const& opts) {
 	char const* p = text;
 	while (*p) {
 		unsigned int c = 0;
-		int char_len = ImTextCharFromUtf8(&c, p, nullptr);
+		int char_len = utf8_next(&c, p);
 		if (char_len == 0) break;
 
 		ImFontGlyph const* glyph = baked->FindGlyph((ImWchar)c);
@@ -7857,7 +7863,7 @@ void iam_text_path(ImGuiID path_id, char const* text, iam_text_path_opts const& 
 
 	while (*p) {
 		unsigned int c = 0;
-		int char_len = ImTextCharFromUtf8(&c, p, nullptr);
+		int char_len = utf8_next(&c, p);
 		if (char_len == 0) break;
 
 		ImFontGlyph const* glyph = baked->FindGlyph((ImWchar)c);
@@ -7970,7 +7976,7 @@ void iam_text_path_animated(ImGuiID path_id, char const* text, float progress, i
 	char const* p = text;
 	while (*p) {
 		unsigned int c = 0;
-		int char_len = ImTextCharFromUtf8(&c, p, nullptr);
+		int char_len = utf8_next(&c, p);
 		if (char_len == 0) break;
 		char_count++;
 		p += char_len;
@@ -7988,7 +7994,7 @@ void iam_text_path_animated(ImGuiID path_id, char const* text, float progress, i
 
 	while (*p && char_idx < visible_chars) {
 		unsigned int c = 0;
-		int char_len = ImTextCharFromUtf8(&c, p, nullptr);
+		int char_len = utf8_next(&c, p);
 		if (char_len == 0) break;
 
 		ImFontGlyph const* glyph = baked->FindGlyph((ImWchar)c);
@@ -8065,27 +8071,35 @@ void iam_text_path_animated(ImGuiID path_id, char const* text, float progress, i
 // TEXT STAGGER - Per-character animation effects
 // ============================================================
 
-// Stagger unit index for every character (chars: index, words: word index, lines: line index); returns the unit count
-static int text_units(char const* text, int split, ImVector<int>& units) {
-	units.resize(0);
-	int unit = -1, idx = 0;
+// Stagger unit of each successive character (chars: index, words: word index, lines: line index)
+struct text_unit_counter {
+	int split, unit = -1, idx = 0;
 	bool prev_space = true;
-	for (char const* p = text; *p; ) {
-		unsigned int c;
-		int len = ImTextCharFromUtf8(&c, p, nullptr);
-		if (len == 0) break;
+	explicit text_unit_counter(int s) : split(s) {}
+	int next(unsigned int c) {
 		bool space = (c == ' ' || c == '\t' || c == '\n' || c == '\r');
 		if (split == iam_text_split_words) { if (!space && prev_space) unit++; }
 		else if (split == iam_text_split_lines) { if (idx == 0) unit = 0; }
 		else unit = idx;
-		units.push_back(unit < 0 ? 0 : unit);
+		int u = unit < 0 ? 0 : unit;
 		if (split == iam_text_split_lines && c == '\n') unit++;
 		prev_space = space;
-		p += len;
 		idx++;
+		return u;
 	}
+};
+
+// Number of stagger units in the text (0 for empty text)
+static int text_unit_count(char const* text, int split) {
+	text_unit_counter uc(split);
 	int count = 0;
-	for (int i = 0; i < units.Size; i++) count = ImMax(count, units[i] + 1);
+	for (char const* p = text; *p; ) {
+		unsigned int c;
+		int len = utf8_next(&c, p);
+		if (len == 0) break;
+		count = ImMax(count, uc.next(c) + 1);
+		p += len;
+	}
 	return count;
 }
 
@@ -8100,7 +8114,7 @@ float iam_text_stagger_width(char const* text, iam_text_stagger_opts const& opts
 	float line_width = 0.0f;
 	while (*p) {
 		unsigned int c;
-		int char_len = ImTextCharFromUtf8(&c, p, nullptr);
+		int char_len = utf8_next(&c, p);
 		if (char_len == 0) break;
 
 		if (c == '\n') { width = ImMax(width, line_width); line_width = 0.0f; p += char_len; continue; }
@@ -8119,8 +8133,7 @@ float iam_text_stagger_width(char const* text, iam_text_stagger_opts const& opts
 
 float iam_text_stagger_duration(char const* text, iam_text_stagger_opts const& opts) {
 	if (!text || !*text) return 0.0f;
-	ImVector<int> units;
-	int unit_count = text_units(text, opts.split, units);
+	int unit_count = text_unit_count(text, opts.split);
 	if (unit_count == 0) return 0.0f;
 	return (unit_count - 1) * opts.char_delay + opts.char_duration;
 }
@@ -8134,34 +8147,24 @@ void iam_text_stagger(ImGuiID id, char const* text, float progress, iam_text_sta
 	float font_size = ImGui::GetFontSize() * opts.font_scale;
 	FontType* baked = GetBakedFont(font, font_size);
 
-	// Count characters
-	int char_count = 0;
-	char const* p = text;
-	while (*p) {
-		unsigned int c;
-		int char_len = ImTextCharFromUtf8(&c, p, nullptr);
-		if (char_len == 0) break;
-		char_count++;
-		p += char_len;
-	}
+	int const unit_count = text_unit_count(text, opts.split);
+	if (unit_count == 0) return;
 
-	if (char_count == 0) return;
-
-	float total_duration = iam_text_stagger_duration(text, opts);
+	float total_duration = (unit_count - 1) * opts.char_delay + opts.char_duration;
 	float current_time = progress * total_duration;
 
-	ImVector<int> units;
-	text_units(text, opts.split, units);
+	text_unit_counter units(opts.split);
 	float const start_x = IAM_VEC2_TO_IM(opts.pos).x;
 	float cursor_x = start_x;
 	float cursor_y = IAM_VEC2_TO_IM(opts.pos).y;
-	p = text;
+	char const* p = text;
 	int char_idx = 0;
 
 	while (*p) {
 		unsigned int c;
-		int char_len = ImTextCharFromUtf8(&c, p, nullptr);
+		int char_len = utf8_next(&c, p);
 		if (char_len == 0) break;
+		int const unit_idx = units.next(c);
 
 		if (c == '\n') {  // new line
 			cursor_x = start_x;
@@ -8178,7 +8181,6 @@ void iam_text_stagger(ImGuiID id, char const* text, float progress, iam_text_sta
 		}
 
 		// Calculate character animation progress (characters of one unit share its timing)
-		int const unit_idx = char_idx < units.Size ? units[char_idx] : char_idx;
 		float char_start_time = unit_idx * opts.char_delay;
 		float char_progress = 0.0f;
 		float raw_progress = 0.0f;
