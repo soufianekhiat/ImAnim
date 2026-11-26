@@ -131,6 +131,17 @@ int main() {
 	bi.refresh(); bi.get_float(1, &bv);
 	CHECK(near(bv, iam_eval_preset(iam_ease_out_back, t3), 1e-5f), "clip key back params ignored when disabled");
 
+	// ---------------- LUT eases follow iam_set_ease_lut_samples ----------------
+	{
+		iam_ease_desc const bez = iam_ease_bezier(0.2f, 0.9f, 0.3f, 1.0f);
+		iam_set_ease_lut_samples(17);
+		float const coarse = iam_ease_eval(bez, 0.97f);  // builds a 17-sample table
+		iam_set_ease_lut_samples(1025);                  // more samples than that table has
+		float const fine = iam_ease_eval(bez, 0.97f);
+		iam_set_ease_lut_samples(129);
+		CHECK(fine > 0.0f && fine <= 1.0f && fabsf(fine - coarse) < 0.02f, "LUT rebuilt when the sample count grows (%.4f vs %.4f)", fine, coarse);
+	}
+
 	ImGui::DestroyContext();
 	printf("%s (%d failures)\n", g_fail ? "FAILED" : "ALL PASSED", g_fail);
 	return g_fail ? 1 : 0;

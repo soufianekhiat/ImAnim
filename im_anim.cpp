@@ -290,13 +290,10 @@ static float const EASE_EPSILON = 1e-6f;
 struct ease_lut {
 	iam_ease_desc		desc;
 	ImVector<float>		samples;
-	int					count;
-	ease_lut() { count = 0; }
 };
 
 struct ease_lut_pool {
 	iam_pool<ease_lut>	pool;
-	ImGuiStorage		map;
 	int					sample_count;
 	ease_lut_pool() { sample_count = 129; }
 
@@ -426,21 +423,13 @@ struct ease_lut_pool {
 
 	float eval_lut(iam_ease_desc const& d, float t) {
 		if (t < 0.f) t = 0.f; else if (t > 1.f) t = 1.f;
-		ImGuiID key = hash_desc(d);
-		int idx = map.GetInt(key, -1);
-		ease_lut* lut;
-		if (idx == -1) {
-			lut = pool.GetOrAddByKey(key);
-			lut->desc = d;
-			build_lut(*lut);
-			map.SetInt(key, pool.GetIndex(lut));
-		} else {
-			lut = pool.GetByIndex(idx);
-		}
-		float fi = t * (float)(sample_count - 1);
+		ease_lut* lut = pool.GetOrAddByKey(hash_desc(d));
+		if (lut->samples.Size != sample_count) { lut->desc = d; build_lut(*lut); }  // new, or iam_set_ease_lut_samples changed the count
+		int const n = lut->samples.Size;
+		float fi = t * (float)(n - 1);
 		int i0 = (int)fi;
 		int i1 = i0 + 1;
-		if (i1 >= sample_count) i1 = sample_count - 1;
+		if (i1 >= n) i1 = n - 1;
 		float frac = fi - (float)i0;
 		return lut->samples[i0] + (lut->samples[i1] - lut->samples[i0]) * frac;
 	}
