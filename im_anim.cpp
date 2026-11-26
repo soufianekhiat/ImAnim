@@ -7549,53 +7549,37 @@ morph_state* get_morph_state(ImGuiID id, ImGuiID channel_id) {
 	return s;
 }
 
-// Sample a path at uniform intervals for morphing
-void sample_path(ImGuiID path_id, int samples, ImVector<ImVec2>& out_points, bool use_arc_length) {
-	out_points.resize(samples);
+// A path sampled at `count` uniform steps (of t, or of arc length); a sample is computed only when
+// read, so a morph lookup costs a few path evaluations instead of resampling both paths
+struct sampled_path {
+	iam_path_detail::path_data* path;
+	int Size;
+	bool arc;
 
-	iam_path_detail::path_data* path = iam_path_detail::get_path(path_id);
-	if (!path || path->segments.Size == 0) {
-		// Fill with zeros if path doesn't exist
-		for (int i = 0; i < samples; i++) {
-			out_points[i] = ImVec2(0, 0);
-		}
-		return;
+	sampled_path(ImGuiID path_id, int count, bool use_arc_length) : Size(count) {
+		path = iam_path_detail::get_path(path_id);
+		if (path && path->segments.Size == 0) path = nullptr;  // missing or empty: samples are (0, 0)
+		if (path && use_arc_length && !path->has_arc_lut) path->build_arc_lut(64);
+		arc = path && use_arc_length && path->has_arc_lut;
 	}
-
-	// Build arc-length LUT if needed and using arc-length sampling
-	if (use_arc_length && !path->has_arc_lut) {
-		path->build_arc_lut(64);
+	ImVec2 operator[](int i) const {
+		if (!path) return ImVec2(0, 0);
+		float t = (Size > 1) ? (float)i / (float)(Size - 1) : 0.0f;
+		return path->evaluate(arc ? path->distance_to_t(t * path->total_length) : t);
 	}
+};
 
-	for (int i = 0; i < samples; i++) {
-		float t = (samples > 1) ? (float)i / (float)(samples - 1) : 0.0f;
-
-		if (use_arc_length && path->has_arc_lut) {
-			float distance = t * path->total_length;
-			float path_t = path->distance_to_t(distance);
-			out_points[i] = path->evaluate(path_t);
-		} else {
-			out_points[i] = path->evaluate(t);
-		}
-	}
-}
-
-// Interpolate between two point arrays
-ImVec2 lerp_sampled(ImVector<ImVec2> const& a, ImVector<ImVec2> const& b, float t, float blend) {
+// Interpolate between two sampled paths
+ImVec2 lerp_sampled(sampled_path const& a, sampled_path const& b, float t, float blend) {
 	int n = a.Size;
 	if (n == 0) return ImVec2(0, 0);
 
 	// Handle endpoints
-	if (t <= 0.0f) {
+	if (t <= 0.0f || t >= 1.0f) {
+		ImVec2 const pa = a[t <= 0.0f ? 0 : n - 1], pb = b[t <= 0.0f ? 0 : n - 1];
 		return ImVec2(
-			a[0].x + (b[0].x - a[0].x) * blend,
-			a[0].y + (b[0].y - a[0].y) * blend
-		);
-	}
-	if (t >= 1.0f) {
-		return ImVec2(
-			a[n-1].x + (b[n-1].x - a[n-1].x) * blend,
-			a[n-1].y + (b[n-1].y - a[n-1].y) * blend
+			pa.x + (pb.x - pa.x) * blend,
+			pa.y + (pb.y - pa.y) * blend
 		);
 	}
 
@@ -7610,13 +7594,14 @@ ImVec2 lerp_sampled(ImVector<ImVec2> const& a, ImVector<ImVec2> const& b, float 
 	}
 
 	// Interpolate within segment for both paths
+	ImVec2 const a0 = a[idx], a1 = a[idx + 1], b0 = b[idx], b1 = b[idx + 1];
 	ImVec2 pa = ImVec2(
-		a[idx].x + (a[idx+1].x - a[idx].x) * frac,
-		a[idx].y + (a[idx+1].y - a[idx].y) * frac
+		a0.x + (a1.x - a0.x) * frac,
+		a0.y + (a1.y - a0.y) * frac
 	);
 	ImVec2 pb = ImVec2(
-		b[idx].x + (b[idx+1].x - b[idx].x) * frac,
-		b[idx].y + (b[idx+1].y - b[idx].y) * frac
+		b0.x + (b1.x - b0.x) * frac,
+		b0.y + (b1.y - b0.y) * frac
 	);
 
 	// Blend between paths
@@ -7627,7 +7612,7 @@ ImVec2 lerp_sampled(ImVector<ImVec2> const& a, ImVector<ImVec2> const& b, float 
 }
 
 // Get tangent from sampled points
-ImVec2 tangent_sampled(ImVector<ImVec2> const& a, ImVector<ImVec2> const& b, float t, float blend) {
+ImVec2 tangent_sampled(sampled_path const& a, sampled_path const& b, float t, float blend) {
 	int n = a.Size;
 	if (n < 2) return ImVec2(1, 0);
 
@@ -7667,14 +7652,8 @@ static ImVec2 iam_path_morph_impl(ImGuiID path_a, ImGuiID path_b, float t, float
 		return iam_path_evaluate_impl(path_b, t);
 	}
 
-	// Sample both paths
-	static ImVector<ImVec2> samples_a;
-	static ImVector<ImVec2> samples_b;
-
-	sample_path(path_a, opts.samples, samples_a, opts.use_arc_length);
-	sample_path(path_b, opts.samples, samples_b, opts.use_arc_length);
-
-	// Interpolate
+	sampled_path const samples_a(path_a, opts.samples, opts.use_arc_length);
+	sampled_path const samples_b(path_b, opts.samples, opts.use_arc_length);
 	return lerp_sampled(samples_a, samples_b, t, blend);
 }
 
@@ -7693,13 +7672,8 @@ static ImVec2 iam_path_morph_tangent_impl(ImGuiID path_a, ImGuiID path_b, float 
 		return iam_path_tangent_impl(path_b, t);
 	}
 
-	// Sample both paths
-	static ImVector<ImVec2> samples_a;
-	static ImVector<ImVec2> samples_b;
-
-	sample_path(path_a, opts.samples, samples_a, opts.use_arc_length);
-	sample_path(path_b, opts.samples, samples_b, opts.use_arc_length);
-
+	sampled_path const samples_a(path_a, opts.samples, opts.use_arc_length);
+	sampled_path const samples_b(path_b, opts.samples, opts.use_arc_length);
 	return tangent_sampled(samples_a, samples_b, t, blend);
 }
 
