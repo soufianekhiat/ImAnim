@@ -9141,7 +9141,7 @@ iam_gradient iam_tween_gradient(ImGuiID id, ImGuiID channel_id, iam_gradient con
 	// Check if target changed
 	bool change = (c->policy != policy) || (c->ez.type != ez.type) ||
 	              (c->ez.p0 != ez.p0) || (c->ez.p1 != ez.p1) || (c->ez.p2 != ez.p2) || (c->ez.p3 != ez.p3) ||
-	              (c->progress() >= 1.0f) || (c->target.stop_count() != target.stop_count());
+	              (c->target.stop_count() != target.stop_count());  // a finished tween lands in tick()
 
 	if (!change) {
 		for (int i = 0; i < target.stop_count() && !change; ++i) {
@@ -9159,7 +9159,7 @@ iam_gradient iam_tween_gradient(ImGuiID id, ImGuiID channel_id, iam_gradient con
 			c->sleeping = 1; c->dur = 1e-6f; c->ez = ez; c->policy = policy; c->color_space = color_space;
 			c->sleeping = 1;
 		} else {
-			if (c->progress() < 1.0f && dt > 0) c->tick(dt);
+			c->evaluate();  // current at this time (lands a finished tween) before restarting from it
 			c->set(target, dur, ez, policy, color_space);
 			c->tick(dt);
 		}
@@ -9281,7 +9281,8 @@ static float angle_diff(float from, float to) {
 	return angle_diff_mode(from, to, iam_rotation_shortest);
 }
 
-iam_transform iam_transform_lerp(iam_transform const& a, iam_transform const& b, float t, int rotation_mode) {
+// rot_diff: angle_diff_mode(a.rotation, b.rotation, mode)
+static iam_transform transform_lerp_diff(iam_transform const& a, iam_transform const& b, float t, float rot_diff) {
 	ImVec2 a_pos = IAM_VEC2_TO_IM(a.position), b_pos = IAM_VEC2_TO_IM(b.position);
 	ImVec2 a_scl = IAM_VEC2_TO_IM(a.scale), b_scl = IAM_VEC2_TO_IM(b.scale);
 	iam_transform result;
@@ -9296,11 +9297,12 @@ iam_transform iam_transform_lerp(iam_transform const& a, iam_transform const& b,
 	float scale_y = a_scl.y + (b_scl.y - a_scl.y) * t;
 	result.scale = IAM_VEC2_FROM_IM(ImVec2(scale_x, scale_y));
 
-	// Lerp rotation using specified mode
-	float diff = angle_diff_mode(a.rotation, b.rotation, rotation_mode);
-	result.rotation = a.rotation + diff * t;
-
+	result.rotation = a.rotation + rot_diff * t;
 	return result;
+}
+
+iam_transform iam_transform_lerp(iam_transform const& a, iam_transform const& b, float t, int rotation_mode) {
+	return transform_lerp_diff(a, b, t, angle_diff_mode(a.rotation, b.rotation, rotation_mode));
 }
 
 iam_transform iam_transform_from_matrix(float m00, float m01, float m10, float m11, float tx, float ty) {
@@ -9347,11 +9349,12 @@ struct transform_chan {
 	iam_ease_desc ez;
 	int policy;
 	int rotation_mode;
+	float rot_diff;  // rotation from start to target in rotation_mode, set with them
 	unsigned last_seen_frame;
 	unsigned sleeping;
 
 	transform_chan() : current(), start(), target() {
-		dur = 1e-6f; t = 1.0f; start_time = 0;
+		dur = 1e-6f; t = 1.0f; start_time = 0; rot_diff = 0.0f;
 		ez = { iam_ease_out_cubic, 0, 0, 0, 0 };
 		policy = iam_policy_crossfade;
 		rotation_mode = iam_rotation_shortest;
@@ -9369,6 +9372,7 @@ struct transform_chan {
 		ez = e;
 		policy = pol;
 		rotation_mode = rot_mode;
+		rot_diff = angle_diff_mode(start.rotation, target.rotation, rot_mode);
 		sleeping = 0;
 		if (iam_detail::g_reduced_motion) { current = target; t = 1.0f; sleeping = 1; }  // reduced motion: land immediately
 	}
@@ -9385,7 +9389,7 @@ struct transform_chan {
 		progress();
 		if (t >= 1.0f) { current = target; sleeping = 1; return current; }
 		float k = iam_detail::eval(ez, t);
-		current = iam_transform_lerp(start, target, k, rotation_mode);
+		current = transform_lerp_diff(start, target, k, rot_diff);
 		return current;
 	}
 
@@ -9422,24 +9426,17 @@ iam_transform iam_tween_transform(ImGuiID id, ImGuiID channel_id, iam_transform 
 	}
 	c->last_seen_frame = g_transform_frame;
 
-	// Fast path: sleeping and target unchanged
-	if (c->sleeping) {
-		float pos_diff = fabsf(IAM_VEC2_TO_IM(c->target.position).x - IAM_VEC2_TO_IM(target.position).x) + fabsf(IAM_VEC2_TO_IM(c->target.position).y - IAM_VEC2_TO_IM(target.position).y);
-		float rot_diff = fabsf(angle_diff(c->target.rotation, target.rotation));
-		float scale_diff = fabsf(IAM_VEC2_TO_IM(c->target.scale).x - IAM_VEC2_TO_IM(target.scale).x) + fabsf(IAM_VEC2_TO_IM(c->target.scale).y - IAM_VEC2_TO_IM(target.scale).y);
-		if (pos_diff <= 1e-6f && rot_diff <= 1e-6f && scale_diff <= 1e-6f) {
-			return c->current;
-		}
-	}
-
-	// Check if target changed
+	// Check if target changed (an equal rotation needs no wrapping)
 	float pos_diff = fabsf(IAM_VEC2_TO_IM(c->target.position).x - IAM_VEC2_TO_IM(target.position).x) + fabsf(IAM_VEC2_TO_IM(c->target.position).y - IAM_VEC2_TO_IM(target.position).y);
-	float rot_diff = fabsf(angle_diff(c->target.rotation, target.rotation));
+	float rot_diff = c->target.rotation == target.rotation ? 0.0f : fabsf(angle_diff(c->target.rotation, target.rotation));
 	float scale_diff = fabsf(IAM_VEC2_TO_IM(c->target.scale).x - IAM_VEC2_TO_IM(target.scale).x) + fabsf(IAM_VEC2_TO_IM(c->target.scale).y - IAM_VEC2_TO_IM(target.scale).y);
+
+	// Fast path: sleeping and target unchanged
+	if (c->sleeping && pos_diff <= 1e-6f && rot_diff <= 1e-6f && scale_diff <= 1e-6f) return c->current;
 
 	bool change = (c->policy != policy) || (c->rotation_mode != rotation_mode) || (c->ez.type != ez.type) ||
 	              (c->ez.p0 != ez.p0) || (c->ez.p1 != ez.p1) || (c->ez.p2 != ez.p2) || (c->ez.p3 != ez.p3) ||
-	              (pos_diff > 1e-6f) || (rot_diff > 1e-6f) || (scale_diff > 1e-6f) || (c->progress() >= 1.0f);
+	              (pos_diff > 1e-6f) || (rot_diff > 1e-6f) || (scale_diff > 1e-6f);  // a finished tween lands in tick()
 
 	if (change) {
 		if (policy == iam_policy_cut) {
@@ -9448,7 +9445,7 @@ iam_transform iam_tween_transform(ImGuiID id, ImGuiID channel_id, iam_transform 
 			c->rotation_mode = rotation_mode;
 			c->sleeping = 1;
 		} else {
-			if (c->progress() < 1.0f && dt > 0) c->tick(dt);
+			c->evaluate();  // current at this time (lands a finished tween) before restarting from it
 			c->set(target, dur, ez, policy, rotation_mode);
 			c->tick(dt);
 		}

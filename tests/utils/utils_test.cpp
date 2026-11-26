@@ -156,6 +156,42 @@ int main() {
 		ImGui::GetStyle() = original;
 	}
 
+	// ---------------- Transform tween: rotation follows its mode, also after a retarget ----------------
+	{
+		float const two_pi = 6.2831853f;
+		float const way[4] = { 1.0f, 1.0f - two_pi, 1.0f, 1.0f - two_pi };  // rotation travelled: shortest, longest, cw, ccw
+		bool ok = true;
+		for (int mode = iam_rotation_shortest; mode <= iam_rotation_ccw; mode++) {
+			ImGuiID const id = 900 + (ImGuiID)mode;
+			iam_transform target; target.rotation = 0.0f;
+			begin_frame(); iam_tween_transform(id, 1, target, 0.25f, lin, iam_policy_crossfade, mode, dt); end_frame();
+			target.rotation = 1.0f;
+			float mid = 0.0f, last = 0.0f;
+			for (int f = 0; f < 30; f++) {
+				begin_frame();
+				last = iam_tween_transform(id, 1, target, 0.25f, lin, iam_policy_crossfade, mode, dt).rotation;
+				if (f == 5) mid = last;
+				end_frame();
+			}
+			// Direction from the mode; landing snaps to the target value (same angle as the end of the path)
+			if (!(mid != 0.0f && (mid > 0.0f) == (way[mode] > 0.0f) && last == 1.0f)) ok = false;
+			if (mode == iam_rotation_shortest) {  // retarget: the new rotation difference is used
+				target.rotation = 2.0f;
+				for (int f = 0; f < 30; f++) { begin_frame(); last = iam_tween_transform(id, 1, target, 0.25f, lin, iam_policy_crossfade, mode, dt).rotation; end_frame(); }
+				if (!near(last, 2.0f, 1e-4f)) ok = false;
+			}
+		}
+		CHECK(ok, "transform tween rotates per mode (shortest / longest / cw / ccw) and lands, also after a retarget");
+		// A finished gradient tween lands exactly on its target
+		iam_gradient g0 = iam_gradient::two_color(iam_v4(1, 0, 0, 1), iam_v4(0, 0, 1, 1)), g1 = iam_gradient::two_color(iam_v4(0, 1, 0, 1), iam_v4(1, 1, 0, 0.5f));
+		begin_frame(); iam_tween_gradient(950, 1, g0, 0.25f, lin, iam_policy_crossfade, iam_col_oklab, dt); end_frame();
+		iam_gradient gl;
+		for (int f = 0; f < 30; f++) { begin_frame(); gl = iam_tween_gradient(950, 1, g1, 0.25f, lin, iam_policy_crossfade, iam_col_oklab, dt); end_frame(); }
+		bool landed = gl.colors.Size == 2;
+		for (int i = 0; landed && i < 2; i++) landed = gl.colors[i].x == g1.colors[i].x && gl.colors[i].y == g1.colors[i].y && gl.colors[i].z == g1.colors[i].z && gl.colors[i].w == g1.colors[i].w;
+		CHECK(landed, "gradient tween lands on its target");
+	}
+
 	// ---------------- Color tweens match iam_get_blended_color, after retarget and rebase ----------------
 	{
 		ImVec4 const red(1, 0, 0, 1), blue(0, 0, 1, 1), green(0, 1, 0, 0.5f);
