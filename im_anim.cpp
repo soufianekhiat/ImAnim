@@ -1782,8 +1782,7 @@ namespace iam_spring_detail {
 
 	// Distinct key per value type so a float and a vec2 spring can share (id, channel)
 	static ImGuiID key(ImGuiID id, ImGuiID channel, int n) {
-		ImGuiID k = iam_detail::make_key(id, channel);
-		return ImHashData(&n, sizeof(n), k);
+		return iam_detail::make_key(id, channel ^ ((ImGuiID)n * 0x9E3779B9u));
 	}
 
 	static spring_chan* get(ImGuiID k, float const* init, int n, iam_spring_params const& p, bool* created) {
