@@ -1428,8 +1428,13 @@ struct fill_writer {
 	// linear gradients carry t in the vertices, radial ones evaluate it at each vertex
 	void paint_poly(ImVector<pvert> const& poly, float lo, float hi) {
 		if (poly.Size < 3) return;
-		flush();
-		dl->PrimReserve((poly.Size - 2) * 3, poly.Size);
+		if (poly.Size == 4) {  // quads (most pieces) share the batched reservation of Quad()
+			if (reserved < 4) { flush(); dl->PrimReserve(6 * 64, 4 * 64); reserved = 4 * 64; }
+			reserved -= 4;
+		} else {
+			flush();
+			dl->PrimReserve((poly.Size - 2) * 3, poly.Size);
+		}
 		ImDrawIdx const base = (ImDrawIdx)dl->_VtxCurrentIdx;
 		bool const linear = paint->p->type == 1;
 		for (int i = 0; i < poly.Size; ++i) {
@@ -1452,6 +1457,7 @@ struct fill_writer {
 			float cuts[MAX_STOPS + 2];
 			int nc = 0;
 			for (int i = 0; i < pe->p->n; i++) { float const o = pe->p->off[i]; if (o > tmin && o < tmax) cuts[nc++] = o; }
+			if (nc == 0) { paint_poly(quad, -FLT_MAX, FLT_MAX); return; }  // no stop inside: clipping would keep it whole
 			float lo = -FLT_MAX;
 			for (int ci = 0; ci <= nc; ++ci) {
 				float const hi = ci < nc ? cuts[ci] : FLT_MAX;
