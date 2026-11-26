@@ -256,6 +256,23 @@ int main() {
 		CHECK(ok[0] && ok[1] && ok[2] && ok[3] && ok[4], "color tweens follow iam_get_blended_color in every space (%d%d%d%d%d)", ok[0], ok[1], ok[2], ok[3], ok[4]);
 	}
 
+	// ---------------- iam_gc also collects oscillator and gradient tween states ----------------
+	{
+		// 8801 is used once then left idle; 8802 is used every frame
+		float first = 0.0f, kept = 0.0f, later = 0.0f, gone = 0.0f;
+		begin_frame(); first = iam_oscillate(8801, 1.0f, 0.7f, iam_wave_sine, 0.0f, dt); kept = iam_oscillate(8802, 1.0f, 0.7f, iam_wave_sine, 0.0f, dt); end_frame();
+		for (int f = 0; f < 20; f++) { begin_frame(); later = iam_oscillate(8802, 1.0f, 0.7f, iam_wave_sine, 0.0f, dt); end_frame(); }
+		iam_gc(5);
+		begin_frame(); gone = iam_oscillate(8801, 1.0f, 0.7f, iam_wave_sine, 0.0f, dt); later = iam_oscillate(8802, 1.0f, 0.7f, iam_wave_sine, 0.0f, dt); end_frame();
+		iam_gradient const g0 = iam_gradient::two_color(iam_v4(1, 0, 0, 1), iam_v4(0, 0, 1, 1)), g1 = iam_gradient::two_color(iam_v4(0, 1, 0, 1), iam_v4(0, 1, 0, 1));
+		begin_frame(); iam_tween_gradient(8803, 1, g0, 1.0f, lin, iam_policy_crossfade, iam_col_srgb, dt); end_frame();
+		for (int f = 0; f < 10; f++) { begin_frame(); end_frame(); }
+		iam_gc(5);
+		begin_frame(); iam_gradient const gn = iam_tween_gradient(8803, 1, g1, 1.0f, lin, iam_policy_crossfade, iam_col_srgb, dt); end_frame();
+		CHECK(gone == first && later != kept && gn.colors[0].y > 0.9f,  // a new channel starts from white; the collected one had landed on red
+		      "oscillator / gradient states idle past max_age are collected (restart %.4f = %.4f, live one at %.4f, gradient restarted %.3f %.3f)", gone, first, later, gn.colors[0].x, gn.colors[0].y);
+	}
+
 	// ---------------- Channel pool: growth, gc sweeps and key reuse ----------------
 	{
 		// A long-lived channel must keep its state while thousands of others come and go.

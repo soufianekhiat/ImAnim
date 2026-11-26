@@ -1124,6 +1124,7 @@ static void iam_track_velocity_clear();
 static void iam_state_gc(unsigned max_age);  // State blending section
 static void iam_trail_gc(unsigned max_age);  // Trails section
 static void iam_particles_gc(unsigned max_age);  // Particles section
+static void iam_misc_gc(unsigned max_age);       // Oscillators, shake / wiggle, noise, morph, gradient and transform tweens
 
 void iam_gc(unsigned int max_age_frames) {
 	iam_spring_gc(max_age_frames);
@@ -1133,6 +1134,7 @@ void iam_gc(unsigned int max_age_frames) {
 	iam_state_gc(max_age_frames);
 	iam_trail_gc(max_age_frames);
 	iam_particles_gc(max_age_frames);
+	iam_misc_gc(max_age_frames);
 	iam_detail::g_float.gc(max_age_frames);
 	iam_detail::g_vec2.gc(max_age_frames);
 	iam_detail::g_vec4.gc(max_age_frames);
@@ -7583,8 +7585,8 @@ morph_state* get_morph_state(ImGuiID id, ImGuiID channel_id) {
 		s = g_morph_states.GetOrAddByKey(key);
 		s->blend = 0.0f;
 		s->path_t = 0.0f;
-		s->last_frame = 0;
 	}
+	s->last_frame = iam_detail::g_frame;  // for iam_gc
 	return s;
 }
 
@@ -8676,8 +8678,8 @@ noise_state* get_noise_state(ImGuiID id) {
 	if (!s) {
 		s = g_noise_states.GetOrAddByKey(id);
 		s->time = 0.0f;
-		s->last_frame = 0;
 	}
+	s->last_frame = iam_detail::g_frame;  // for iam_gc
 	return s;
 }
 
@@ -9136,7 +9138,6 @@ struct gradient_chan {
 };
 
 static iam_pool<gradient_chan> g_gradient_pool;
-static unsigned g_gradient_frame = 0;
 
 } // namespace iam_gradient_detail
 
@@ -9146,7 +9147,7 @@ iam_gradient iam_tween_gradient(ImGuiID id, ImGuiID channel_id, iam_gradient con
 	dt *= iam_detail::g_time_scale;
 	ImGuiID key = iam_detail::make_key(id, channel_id);
 	gradient_chan* c = g_gradient_pool.GetOrAddByKey(key);
-	c->last_seen_frame = g_gradient_frame;
+	c->last_seen_frame = iam_detail::g_frame;
 
 	// Fast path: sleeping and target unchanged
 	if (c->sleeping && c->target.stop_count() == target.stop_count()) {
@@ -9420,9 +9421,24 @@ struct transform_chan {
 };
 
 static iam_pool<transform_chan> g_transform_pool;
-static unsigned g_transform_frame = 0;
 
 } // namespace iam_transform_detail
+
+// Removes the states of a pool not used for more than max_age frames
+template <typename T, typename F> static void pool_gc(iam_pool<T>& pool, unsigned max_age, F last_used) {
+	for (int i = 0; i < pool.GetMapSize(); ++i)
+		if (T* s = pool.TryGetMapData(i))
+			if (iam_detail::g_frame - (unsigned)last_used(*s) > max_age) pool.Remove(pool.Map.Data[i].key, pool.GetIndex(s));
+}
+
+static void iam_misc_gc(unsigned max_age) {
+	pool_gc(iam_osc_detail::g_osc_pool, max_age, [](iam_osc_detail::osc_state const& s) { return s.last_frame; });
+	pool_gc(iam_shake_detail::g_shake_pool, max_age, [](iam_shake_detail::shake_state const& s) { return s.last_frame; });
+	pool_gc(iam_noise_detail::g_noise_states, max_age, [](iam_noise_detail::noise_state const& s) { return s.last_frame; });
+	pool_gc(iam_morph_detail::g_morph_states, max_age, [](iam_morph_detail::morph_state const& s) { return s.last_frame; });
+	pool_gc(iam_gradient_detail::g_gradient_pool, max_age, [](iam_gradient_detail::gradient_chan const& s) { return s.last_seen_frame; });
+	pool_gc(iam_transform_detail::g_transform_pool, max_age, [](iam_transform_detail::transform_chan const& s) { return s.last_seen_frame; });
+}
 
 iam_transform iam_tween_transform(ImGuiID id, ImGuiID channel_id, iam_transform const& target, float dur, iam_ease_desc const& ez, int policy, int rotation_mode, float dt) {
 	using namespace iam_transform_detail;
@@ -9447,7 +9463,7 @@ iam_transform iam_tween_transform(ImGuiID id, ImGuiID channel_id, iam_transform 
 		c->rotation_mode = rotation_mode;
 		c->sleeping = 1;
 	}
-	c->last_seen_frame = g_transform_frame;
+	c->last_seen_frame = iam_detail::g_frame;
 
 	// Check if target changed (an equal rotation needs no wrapping)
 	float pos_diff = fabsf(IAM_VEC2_TO_IM(c->target.position).x - IAM_VEC2_TO_IM(target.position).x) + fabsf(IAM_VEC2_TO_IM(c->target.position).y - IAM_VEC2_TO_IM(target.position).y);
@@ -12147,9 +12163,7 @@ bool iam_get_blended_vec4(ImGuiID instance_id, ImGuiID channel, iam_vec4* out) {
 	X(styles, iam_style_detail::g_styles) \
 	X(style_tweens, iam_style_detail::g_style_tweens) \
 	X(gradient_pool, iam_gradient_detail::g_gradient_pool) \
-	X(gradient_frame, iam_gradient_detail::g_gradient_frame) \
 	X(transform_pool, iam_transform_detail::g_transform_pool) \
-	X(transform_frame, iam_transform_detail::g_transform_frame) \
 	X(names, iam_names_detail::g_names) \
 	X(clip_editor_states, iam_clip_editor_detail::g_states)
 
