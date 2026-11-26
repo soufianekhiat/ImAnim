@@ -8781,6 +8781,7 @@ struct style_tween_state {
 	iam_ease_desc ease;
 	int color_space;
 	bool active;
+	bool started;  // a tween ran: once finished, calls with the same target do nothing
 };
 
 static iam_pool<style_tween_state> g_style_tweens;
@@ -8885,8 +8886,8 @@ void iam_style_tween(ImGuiID id, ImGuiID target_style, float duration, iam_ease_
 
 	style_tween_state* state = g_style_tweens.GetOrAddByKey(id);
 
-	// Check if target changed
-	if (state->target_style != target_style || !state->active) {
+	// Start on the first call or when the target changes; a finished tween stays idle
+	if (!state->started || state->target_style != target_style) {
 		// Save current style as source
 		ImGuiID source_id = ImHashStr("__current_style_source");
 		iam_style_register_current(source_id);
@@ -8898,6 +8899,7 @@ void iam_style_tween(ImGuiID id, ImGuiID target_style, float duration, iam_ease_
 		state->ease = ease;
 		state->color_space = color_space;
 		state->active = true;
+		state->started = true;
 	}
 
 	if (!state->active) return;

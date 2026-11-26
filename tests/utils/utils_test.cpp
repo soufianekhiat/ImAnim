@@ -122,6 +122,27 @@ int main() {
 	CHECK(iam_text_to_paths(ImHashStr("none"), "", 40.0f) == 0 && iam_text_to_paths(ImHashStr("none"), "x", 0.0f) == 0, "empty text / zero size: no paths");
 	ImGui::End(); ImGui::Render();
 
+	// ---------------- Style tween: reaches the target, then stays idle until the target changes ----------------
+	{
+		ImGuiStyle const original = ImGui::GetStyle();
+		ImGuiStyle red = original; red.Colors[ImGuiCol_WindowBg] = ImVec4(1, 0, 0, 1); red.Alpha = 0.5f;
+		ImGuiStyle blue = original; blue.Colors[ImGuiCol_WindowBg] = ImVec4(0, 0, 1, 1); blue.Alpha = 0.75f;
+		iam_style_register(ImHashStr("st_red"), red);
+		iam_style_register(ImHashStr("st_blue"), blue);
+		for (int f = 0; f < 30; f++) { begin_frame(); iam_style_tween(77, ImHashStr("st_red"), 0.2f, lin, iam_col_oklab, dt); end_frame(); }
+		ImVec4 const reached = ImGui::GetStyle().Colors[ImGuiCol_WindowBg];
+		CHECK(near(reached.x, 1.0f, 1e-3f) && near(reached.z, 0.0f, 1e-3f) && near(ImGui::GetStyle().Alpha, 0.5f, 1e-4f), "style tween reaches its target (%.3f %.3f)", reached.x, reached.z);
+		ImGui::GetStyle().Alpha = 0.9f;  // edited after the tween finished: an idle tween leaves it alone
+		for (int f = 0; f < 5; f++) { begin_frame(); iam_style_tween(77, ImHashStr("st_red"), 0.2f, lin, iam_col_oklab, dt); end_frame(); }
+		CHECK(ImGui::GetStyle().Alpha == 0.9f, "finished style tween stays idle (alpha %.3f)", ImGui::GetStyle().Alpha);
+		begin_frame(); iam_style_tween(77, ImHashStr("st_blue"), 0.2f, lin, iam_col_oklab, dt); end_frame();
+		float const mid = ImGui::GetStyle().Colors[ImGuiCol_WindowBg].z;
+		for (int f = 0; f < 30; f++) { begin_frame(); iam_style_tween(77, ImHashStr("st_blue"), 0.2f, lin, iam_col_oklab, dt); end_frame(); }
+		ImVec4 const now = ImGui::GetStyle().Colors[ImGuiCol_WindowBg];
+		CHECK(mid > 0.0f && mid < 1.0f && near(now.z, 1.0f, 1e-3f) && near(ImGui::GetStyle().Alpha, 0.75f, 1e-4f), "new target starts a new tween (mid %.3f, end %.3f)", mid, now.z);
+		ImGui::GetStyle() = original;
+	}
+
 	// ---------------- Color tweens match iam_get_blended_color, after retarget and rebase ----------------
 	{
 		ImVec4 const red(1, 0, 0, 1), blue(0, 0, 1, 1), green(0, 1, 0, 0.5f);
