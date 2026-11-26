@@ -140,6 +140,19 @@ int main() {
 		for (int f = 0; f < 30; f++) { begin_frame(); iam_style_tween(77, ImHashStr("st_blue"), 0.2f, lin, iam_col_oklab, dt); end_frame(); }
 		ImVec4 const now = ImGui::GetStyle().Colors[ImGuiCol_WindowBg];
 		CHECK(mid > 0.0f && mid < 1.0f && near(now.z, 1.0f, 1e-3f) && near(ImGui::GetStyle().Alpha, 0.75f, 1e-4f), "new target starts a new tween (mid %.3f, end %.3f)", mid, now.z);
+		// Blends match iam_get_blended_color in every space, also after a style is registered again
+		bool blend_ok = true;
+		for (int pass = 0; pass < 2; pass++) {
+			if (pass == 1) { blue.Colors[ImGuiCol_WindowBg] = ImVec4(0, 1, 0, 0.5f); iam_style_register(ImHashStr("st_blue"), blue); }
+			for (int sp = iam_col_srgb; sp <= iam_col_oklch; sp++) {
+				ImGuiStyle out = original;
+				iam_style_blend_to(ImHashStr("st_red"), ImHashStr("st_blue"), 0.3f, &out, sp);
+				ImVec4 const e = IAM_VEC4_TO_IM(iam_get_blended_color(IAM_VEC4_FROM_IM(red.Colors[ImGuiCol_WindowBg]), IAM_VEC4_FROM_IM(blue.Colors[ImGuiCol_WindowBg]), 0.3f, sp));
+				ImVec4 const v = out.Colors[ImGuiCol_WindowBg];
+				if (!(near(v.x, e.x, 1e-6f) && near(v.y, e.y, 1e-6f) && near(v.z, e.z, 1e-6f) && near(v.w, e.w, 1e-6f))) blend_ok = false;
+			}
+		}
+		CHECK(blend_ok, "style blends follow iam_get_blended_color, also after re-registering");
 		ImGui::GetStyle() = original;
 	}
 

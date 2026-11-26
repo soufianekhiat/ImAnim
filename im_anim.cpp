@@ -8760,6 +8760,16 @@ namespace iam_style_detail {
 struct registered_style {
 	ImGuiStyle style;
 	bool valid;
+	int conv_space = -1;          // space of conv[], -1 when not converted yet
+	ImVec4 conv[ImGuiCol_COUNT];  // style.Colors in conv_space
+
+	ImVec4 const* colors_in(int space) {
+		if (conv_space != space) {
+			for (int i = 0; i < ImGuiCol_COUNT; i++) conv[i] = iam_detail::color::to_space(style.Colors[i], space);
+			conv_space = space;
+		}
+		return conv;
+	}
 };
 
 static iam_pool<registered_style> g_styles;
@@ -8786,7 +8796,8 @@ inline ImVec2 lerp_vec2(ImVec2 a, ImVec2 b, float t) {
 	return ImVec2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
 }
 
-void blend_styles(ImGuiStyle const& a, ImGuiStyle const& b, float t, ImGuiStyle* out, int color_space) {
+// ca / cb: the colours of a / b converted to color_space
+void blend_styles(ImGuiStyle const& a, ImGuiStyle const& b, ImVec4 const* ca, ImVec4 const* cb, float t, ImGuiStyle* out, int color_space) {
 	// Blend all float properties
 	out->Alpha = lerp_float(a.Alpha, b.Alpha, t);
 	out->DisabledAlpha = lerp_float(a.DisabledAlpha, b.DisabledAlpha, t);
@@ -8824,7 +8835,7 @@ void blend_styles(ImGuiStyle const& a, ImGuiStyle const& b, float t, ImGuiStyle*
 
 	// Blend all colors using the existing color space infrastructure
 	for (int i = 0; i < ImGuiCol_COUNT; i++) {
-		out->Colors[i] = iam_detail::color::lerp_color(a.Colors[i], b.Colors[i], t, color_space);
+		out->Colors[i] = iam_detail::color::lerp_in_space(ca[i], cb[i], t, color_space);
 	}
 }
 
@@ -8835,6 +8846,7 @@ void iam_style_register(ImGuiID style_id, ImGuiStyle const& style) {
 	registered_style* s = g_styles.GetOrAddByKey(style_id);
 	s->style = style;
 	s->valid = true;
+	s->conv_space = -1;
 }
 
 void iam_style_register_current(ImGuiID style_id) {
@@ -8865,7 +8877,7 @@ void iam_style_blend_to(ImGuiID style_a, ImGuiID style_b, float t, ImGuiStyle* o
 		return;
 	}
 
-	blend_styles(sa->style, sb->style, t, out_style, color_space);
+	blend_styles(sa->style, sb->style, sa->colors_in(color_space), sb->colors_in(color_space), t, out_style, color_space);
 }
 
 void iam_style_blend(ImGuiID style_a, ImGuiID style_b, float t, int color_space) {
