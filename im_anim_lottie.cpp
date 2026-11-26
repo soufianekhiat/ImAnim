@@ -831,10 +831,13 @@ static void eval(iam_lottie const* L, prop_t const& p, float t, ImVector<float>&
 	float const u = span > 0.0f ? (t - K[k].t) / span : 1.0f;
 	float const* A = L->floats.Data + a;
 	float const* B = L->floats.Data + b;
+	// One easing per dimension up to nease, the last one for the rest (paths: hundreds of floats, one curve)
+	int const ne = ImMin(K[k].nease, an);
+	float w[3];
+	for (int e = 0; e < ne; e++) w[e] = ease_bezier(K[k].ox[e], K[k].oy[e], K[k].ix[e], K[k].iy[e], u);
 	for (int d = 0; d < an; d++) {
-		int const e = ImMin(d, K[k].nease - 1);
-		float const w = ease_bezier(K[k].ox[e], K[k].oy[e], K[k].ix[e], K[k].iy[e], u);
-		out[d] = A[d] + (B[d] - A[d]) * w;
+		float const wd = w[ImMin(d, K[k].nease - 1)];
+		out[d] = A[d] + (B[d] - A[d]) * wd;
 	}
 	if (K[k].spatial && an >= 2) {
 		// Curved motion path: constant speed along the cubic (arc length lookup)
