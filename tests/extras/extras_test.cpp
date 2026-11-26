@@ -145,6 +145,27 @@ int main() {
 	for (int f = 0; f < 10; f++) { begin_frame(); iam_particles(504, nullptr, iam_v2(0, 0), io.DeltaTime, pr); end_frame(); }
 	iam_set_reduced_motion(false);
 	CHECK(iam_particles_count(504) == 0, "reduced motion (scale 0): no emission");
+	// Colour over life: OKLAB blend of the end colours, within 1 LSB per channel
+	{
+		iam_particle_opts pc; pc.rate = 0.0f; pc.lifetime = 1.0f; pc.lifetime_var = 0.0f; pc.size_var = 0.0f; pc.shape = iam_particle_square;
+		pc.color_start = IM_COL32(255, 0, 0, 255); pc.color_end = IM_COL32(0, 0, 255, 128);
+		iam_particles_burst(505, 1);
+		int worst = 0;
+		for (int f = 0; f < 50; f++) {
+			begin_frame();
+			ImDrawList* pdl = ImGui::GetWindowDrawList();
+			int pv = pdl->VtxBuffer.Size;
+			iam_particles(505, pdl, iam_v2(100, 100), io.DeltaTime, pc);
+			if (pdl->VtxBuffer.Size > pv) {
+				float const t = (f + 1) * io.DeltaTime / pc.lifetime;
+				ImU32 const e = ImGui::ColorConvertFloat4ToU32(IAM_VEC4_TO_IM(iam_get_blended_color(IAM_VEC4_FROM_IM(ImGui::ColorConvertU32ToFloat4(pc.color_start)), IAM_VEC4_FROM_IM(ImGui::ColorConvertU32ToFloat4(pc.color_end)), t, iam_col_oklab)));
+				ImU32 const c = pdl->VtxBuffer[pv].col;
+				for (int s = 0; s < 32; s += 8) worst = ImMax(worst, ImAbs((int)((c >> s) & 0xFF) - (int)((e >> s) & 0xFF)));
+			}
+			end_frame();
+		}
+		CHECK(worst <= 1, "particle colour follows the OKLAB blend (worst %d LSB)", worst);
+	}
 
 	ImGui::DestroyContext();
 	printf("%s (%d failures)\n", g_fail ? "FAILED" : "ALL PASSED", g_fail);

@@ -2246,6 +2246,10 @@ namespace iam_particles_detail {
 		int pending_burst;
 		unsigned rng;
 		unsigned last_seen_frame, last_step_frame;
+		// Colour over life: OKLAB blend of the end colours sampled at 256 ages (8-bit output: within 1 LSB)
+		ImU32 lut_start = 0, lut_end = 0;
+		bool lut_valid = false;
+		ImU32 col_lut[256];
 	};
 	static iam_pool<emitter> g_emitters;
 
@@ -2268,10 +2272,15 @@ namespace iam_particles_detail {
 		e->parts.push_back(p);
 	}
 
-	// a, b: the end colours already in OKLAB (converted once per emitter and frame)
-	static ImU32 lerp_col(ImVec4 a, ImVec4 b, float t) {
-		ImVec4 c = iam_detail::color::lerp_in_space(a, b, t, iam_col_oklab);
-		return ImGui::ColorConvertFloat4ToU32(c);
+	static ImU32 const* colour_lut(emitter* e, ImU32 start, ImU32 end) {
+		if (!e->lut_valid || e->lut_start != start || e->lut_end != end) {
+			ImVec4 const a = iam_detail::color::to_space(ImGui::ColorConvertU32ToFloat4(start), iam_col_oklab);
+			ImVec4 const b = iam_detail::color::to_space(ImGui::ColorConvertU32ToFloat4(end), iam_col_oklab);
+			for (int i = 0; i < 256; i++)
+				e->col_lut[i] = ImGui::ColorConvertFloat4ToU32(iam_detail::color::lerp_in_space(a, b, i / 255.0f, iam_col_oklab));
+			e->lut_start = start; e->lut_end = end; e->lut_valid = true;
+		}
+		return e->col_lut;
 	}
 
 	static void gc(unsigned max_age) {
@@ -2344,14 +2353,13 @@ void iam_particles(ImGuiID id, ImDrawList* dl, iam_vec2 emitter_pos, float dt, i
 	}
 
 	if (!dl) return;
-	ImVec4 const lab_start = iam_detail::color::to_space(ImGui::ColorConvertU32ToFloat4(o.color_start), iam_col_oklab);
-	ImVec4 const lab_end = iam_detail::color::to_space(ImGui::ColorConvertU32ToFloat4(o.color_end), iam_col_oklab);
+	ImU32 const* lut = colour_lut(e, o.color_start, o.color_end);
 	for (int i = 0; i < e->parts.Size; i++) {
 		particle const& p = e->parts[i];
 		float t = p.age / p.life;
 		float size = (o.size_start + (o.size_end - o.size_start) * t) * p.size_k;
 		if (size <= 0.0f) continue;
-		ImU32 col = lerp_col(lab_start, lab_end, t);
+		ImU32 col = lut[(int)(ImSaturate(t) * 255.0f + 0.5f)];
 		if ((col & IM_COL32_A_MASK) == 0) continue;
 		switch (o.shape) {
 			case iam_particle_square: dl->AddRectFilled(ImVec2(p.pos.x - size, p.pos.y - size), ImVec2(p.pos.x + size, p.pos.y + size), col); break;
