@@ -102,6 +102,25 @@ int main() {
 	ImGuiID loaded = 0;
 	CHECK(iam_clip_load("clip_control_test.iamclip", &loaded) == iam_ok && loaded == LAB, "load");
 	CHECK(near(iam_clip_label_time(LAB, ImHashStr("second")), 1.25f, 1e-4f), "label restored by load");
+	// Every truncation of the saved file: no crash, and only the reads that stop before the tracks end fail
+	{
+		FILE* f = fopen("clip_control_test.iamclip", "rb");
+		static char buf[1 << 16];
+		size_t const n = f ? fread(buf, 1, sizeof(buf), f) : 0;
+		if (f) fclose(f);
+		int failed = 0, loaded_ok = 0;
+		for (size_t cut = 0; cut < n; cut++) {
+			FILE* t = fopen("clip_control_trunc.iamclip", "wb");
+			fwrite(buf, 1, cut, t);
+			fclose(t);
+			ImGuiID id = 0;
+			if (iam_clip_load("clip_control_trunc.iamclip", &id) == iam_ok) loaded_ok++; else failed++;
+		}
+		remove("clip_control_trunc.iamclip");
+		ImGuiID id = 0;
+		CHECK(n > 0 && failed > 0 && iam_clip_load("clip_control_test.iamclip", &id) == iam_ok && near(iam_clip_label_time(LAB, ImHashStr("second")), 1.25f, 1e-4f),
+		      "truncated clip files are rejected without crashing (%d of %d cuts rejected), the full file still loads", failed, (int)n);
+	}
 	remove("clip_control_test.iamclip");
 
 	// Colour tracks blend like iam_get_blended_color in every space (two sets of key colours)

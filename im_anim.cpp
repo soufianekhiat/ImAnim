@@ -3239,7 +3239,7 @@ struct keyframe {
 	bool		has_bezier;
 	bool		is_spring;
 	iam_spring_params spring;
-	float		value[4];	// f=value[0], v2=(value[0],value[1]), v4=(value[0..3]), i=*(int*)&value[0], color=(value[0..3])
+	float		value[4];	// f=value[0], v2=(value[0],value[1]), v4=(value[0..3]), i=get_int(), color=(value[0..3])
 	float		value_ext[4];// Extended storage for relative types (px_bias for vec4_rel/color_rel)
 
 	// Variation data for repeat with variation feature
@@ -3522,6 +3522,12 @@ static iam_clip_data* find_clip(ImGuiID clip_id) {
 	int idx = g_clip_sys.clip_map.GetInt(clip_id, 0);
 	if (idx == 0) return nullptr;
 	return &g_clip_sys.clips[idx - 1];
+}
+
+// Drops a clip's tracks with their keys (ImVector::clear() runs no destructors: the keys would leak)
+static void clear_tracks(iam_clip_data* clip) {
+	for (int t = 0; t < clip->iam_tracks.Size; t++) clip->iam_tracks[t].keys.clear();
+	clip->iam_tracks.clear();
 }
 
 static iam_instance_data* find_instance(ImGuiID inst_id) {
@@ -4239,7 +4245,7 @@ iam_clip iam_clip::begin(ImGuiID clip_id) {
 	// Reset for building
 	clip->generation++;
 	clip->build_keys.clear();
-	clip->iam_tracks.clear();
+	iam_clip_detail::clear_tracks(clip);
 	clip->labels.clear();
 	clip->group_stack.clear();
 	clip->duration = 0;
@@ -5894,7 +5900,7 @@ void iam_layer_add(iam_instance inst, float weight) {
 	for (int i = 0; i < src->values_float.Data.Size; ++i) {
 		IMGUI_STORAGE_PAIR& p = src->values_float.Data[i];
 		ImGuiID ch = p.key;
-		float val = *(float*)&p.val_i;
+		float val = p.val_f;
 		float acc = g_layer_state.acc_float.GetFloat(ch, 0.0f);
 		float w = g_layer_state.weight_float.GetFloat(ch, 0.0f);
 		g_layer_state.acc_float.SetFloat(ch, acc + val * weight);
@@ -5972,7 +5978,7 @@ void iam_layer_end(ImGuiID instance_id) {
 	for (int i = 0; i < g_layer_state.acc_float.Data.Size; ++i) {
 		IMGUI_STORAGE_PAIR& p = g_layer_state.acc_float.Data[i];
 		float w = g_layer_state.weight_float.GetFloat(p.key, 1.0f);
-		float val = *(float*)&p.val_i / (w > 0.0f ? w : 1.0f);
+		float val = p.val_f / (w > 0.0f ? w : 1.0f);
 		target->blended_float.SetFloat(p.key, val);
 	}
 
@@ -6013,7 +6019,7 @@ bool iam_get_blended_float(ImGuiID instance_id, ImGuiID channel, float* out) {
 	// Check if channel exists in blended data
 	for (int i = 0; i < inst->blended_float.Data.Size; ++i) {
 		if (inst->blended_float.Data[i].key == channel) {
-			*out = *(float*)&inst->blended_float.Data[i].val_i;
+			*out = inst->blended_float.Data[i].val_f;
 			return true;
 		}
 	}
@@ -6290,71 +6296,79 @@ iam_result iam_clip_load(char const* path, ImGuiID* out_clip_id) {
 		g_clip_sys.clip_map.SetInt(clip_id, g_clip_sys.clips.Size);
 	} else {
 		clip = &g_clip_sys.clips[idx - 1];
-		clip->iam_tracks.clear();
+		iam_clip_detail::clear_tracks(clip);
 	}
 
-	// Read clip properties
-	fread(&clip->duration, sizeof(float), 1, f);
-	fread(&clip->delay, sizeof(float), 1, f);
-	fread(&clip->loop_count, sizeof(int), 1, f);
-	fread(&clip->direction, sizeof(int), 1, f);
-	fread(&clip->stagger_count, sizeof(int), 1, f);
-	fread(&clip->stagger_delay, sizeof(float), 1, f);
-	fread(&clip->stagger_center_bias, sizeof(float), 1, f);
+	// Read clip properties (a short read stops the load: counts read from a truncated file are garbage)
+	bool read_ok = true;
+	auto rd = [&](void* dst, size_t size, size_t count, FILE* file) { if (read_ok && fread(dst, size, count, file) != count) read_ok = false; };
+	rd(&clip->duration, sizeof(float), 1, f);
+	rd(&clip->delay, sizeof(float), 1, f);
+	rd(&clip->loop_count, sizeof(int), 1, f);
+	rd(&clip->direction, sizeof(int), 1, f);
+	rd(&clip->stagger_count, sizeof(int), 1, f);
+	rd(&clip->stagger_delay, sizeof(float), 1, f);
+	rd(&clip->stagger_center_bias, sizeof(float), 1, f);
 	clip->loop_delay = 0.0f;
-	if (version >= 4) fread(&clip->loop_delay, sizeof(float), 1, f);
+	if (version >= 4) rd(&clip->loop_delay, sizeof(float), 1, f);
 
 	// Read tracks
 	int track_count;
-	if (fread(&track_count, sizeof(int), 1, f) != 1) {
+	if (!read_ok || fread(&track_count, sizeof(int), 1, f) != 1 || track_count < 0 || track_count > 65536) {
 		fclose(f);
 		return iam_err_bad_arg;
 	}
 
-	for (int t = 0; t < track_count; ++t) {
+	for (int t = 0; t < track_count && read_ok; ++t) {
 		// Add track to clip first, then work with it directly to avoid ImVector copy issues
 		clip->iam_tracks.push_back(iam_track());
 		iam_track& trk = clip->iam_tracks.back();
 
-		fread(&trk.channel, sizeof(ImGuiID), 1, f);
-		fread(&trk.type, sizeof(int), 1, f);
+		rd(&trk.channel, sizeof(ImGuiID), 1, f);
+		rd(&trk.type, sizeof(int), 1, f);
 		if (version >= 4) {
 			int is_relative_i = 0;
-			fread(&trk.color_space, sizeof(int), 1, f);
-			fread(&is_relative_i, sizeof(int), 1, f);
-			fread(&trk.anchor_space, sizeof(int), 1, f);
-			fread(&trk.anchor_axis, sizeof(int), 1, f);
+			rd(&trk.color_space, sizeof(int), 1, f);
+			rd(&is_relative_i, sizeof(int), 1, f);
+			rd(&trk.anchor_space, sizeof(int), 1, f);
+			rd(&trk.anchor_axis, sizeof(int), 1, f);
 			trk.is_relative = (is_relative_i != 0);
 		}
 
-		int key_count;
-		fread(&key_count, sizeof(int), 1, f);
+		int key_count = 0;
+		rd(&key_count, sizeof(int), 1, f);
+		if (key_count < 0 || key_count > (1 << 20)) read_ok = false;
 
-		for (int k = 0; k < key_count; ++k) {
+		for (int k = 0; k < key_count && read_ok; ++k) {
 			keyframe kf;
-			fread(&kf.time, sizeof(float), 1, f);
-			fread(&kf.ease_type, sizeof(int), 1, f);
+			rd(&kf.time, sizeof(float), 1, f);
+			rd(&kf.ease_type, sizeof(int), 1, f);
 			// Read bools as int to match save format
 			int has_bezier_i, is_spring_i;
-			fread(&has_bezier_i, sizeof(int), 1, f);
-			fread(kf.bezier, sizeof(float), 4, f);
-			fread(&is_spring_i, sizeof(int), 1, f);
-			fread(&kf.spring.mass, sizeof(float), 1, f);
-			fread(&kf.spring.stiffness, sizeof(float), 1, f);
-			fread(&kf.spring.damping, sizeof(float), 1, f);
-			fread(&kf.spring.initial_velocity, sizeof(float), 1, f);
-			fread(kf.value, sizeof(float), 4, f);
+			rd(&has_bezier_i, sizeof(int), 1, f);
+			rd(kf.bezier, sizeof(float), 4, f);
+			rd(&is_spring_i, sizeof(int), 1, f);
+			rd(&kf.spring.mass, sizeof(float), 1, f);
+			rd(&kf.spring.stiffness, sizeof(float), 1, f);
+			rd(&kf.spring.damping, sizeof(float), 1, f);
+			rd(&kf.spring.initial_velocity, sizeof(float), 1, f);
+			rd(kf.value, sizeof(float), 4, f);
 			if (version >= 4) {
-				fread(&kf.color_space, sizeof(int), 1, f);
-				fread(kf.value_ext, sizeof(float), 4, f);
+				rd(&kf.color_space, sizeof(int), 1, f);
+				rd(kf.value_ext, sizeof(float), 4, f);
 			}
-			if (version >= 7) read_key_variation(f, kf, trk.type);
+			if (version >= 7 && read_ok && !read_key_variation(f, kf, trk.type)) read_ok = false;
 			kf.has_bezier = (has_bezier_i != 0);
 			kf.is_spring = (is_spring_i != 0);
 			kf.channel = trk.channel;
 			kf.type = trk.type;
-			trk.keys.push_back(kf);
+			if (read_ok) trk.keys.push_back(kf);
 		}
+	}
+	if (!read_ok) {
+		iam_clip_detail::clear_tracks(clip);
+		fclose(f);
+		return iam_err_bad_arg;
 	}
 
 	clip->labels.clear();
@@ -10075,7 +10089,7 @@ void iam_show_debug_timeline(ImGuiID instance_id) {
 						}
 						break;
 					case iam_chan_int:
-						ImGui::Text("Value: %d", *(int*)&key.value[0]);
+						ImGui::Text("Value: %d", key.get_int());
 						break;
 					case iam_chan_color:
 						ImGui::Text("Color: (%.3f, %.3f, %.3f, %.3f)", key.value[0], key.value[1], key.value[2], key.value[3]);
@@ -10431,7 +10445,7 @@ namespace iam_clip_editor_detail {
 
 	static void restore_snapshot(iam_clip_data* clip, snapshot const* s) {
 		for (int t = 0; t < clip->iam_tracks.Size; t++) free_track_keys(clip->iam_tracks[t]);
-		clip->iam_tracks.clear();
+		iam_clip_detail::clear_tracks(clip);
 		int key_i = 0;
 		for (int t = 0; t < s->tracks.Size; t++) {
 			track_header const& h = s->tracks[t];
